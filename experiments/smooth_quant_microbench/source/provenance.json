@@ -1,0 +1,19 @@
+{
+  "extracted_at": "2026-12-17",
+  "origin": "deep_ep/include/deep_ep/impls/ep/dispatch_ep16.hpp",
+  "origin_sha256": "6e837e9d6abab015ea813591d96b6f6048ae8e4e47bb61fcd3b117dfa28a4f1e",
+  "products_function": "ep16_compute_products_vf, lines 452-480",
+  "quantization_function": "ep16_quantize_products_vf, lines 481-510",
+  "scalar_division": "ep16_send_packets, lines 874-883",
+  "prefetch": "ep16_prefetch_bf16, lines 519-532",
+  "preserved_full_kernel_sha256": "a215d1ba14a207e27ae56db15c4b5a4685cb3194855335ee98cbb92e05e4eb2e",
+  "changes": [
+    "Remove routes, ordinal, epoch, SHMEM, URMA and all remote operations",
+    "Make AIV block count a launch parameter with the original balanced contiguous token partition",
+    "Store INT8 and FP32 scale into a single local H+32-byte row",
+    "Keep input ping-pong, output ring of 16 slots and completion groups of four in full",
+    "Add vector diagnostic: repeat quantization in UB using the first row; store one final packet per active block",
+    "Add memory diagnostic: preserve logical GM byte count and store raw BF16 prefixes without quantization",
+    "Alternate modes and core counts using the same buffers; collect native profiler only after all unprofiled samples"
+  ]
+}
