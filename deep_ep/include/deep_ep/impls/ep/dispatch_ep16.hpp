@@ -35,122 +35,47 @@ __simd_vf__ inline void ep16_fill_words_vf(__ubuf__ uint32_t* dst, uint32_t valu
         asc_storealign(dst + offset, values, asc_update_mask_b32(remaining));
 }
 
-// Cleanup uses private, immutable UB storage and separate DMA event pairs.
-// Receive workers split each old source bitmap in two; relay workers split
-// the old source token range. Core zero owns the 22 count probes and only
-// the plan probes used by the retired bank's paired source.
+// Packet payloads are reused through per-invocation epoch stamps, so only the
+// control frames still carry a sentinel head and need retiring. Relay workers
+// split the 24 count frames.
 template <class L>
 class WorkspaceCleanup {
+    static constexpr uint32_t kControlFrames = 24U;
     __gm__ uint8_t* local_;
     const layout::EPWorkspaceLayout<L>& mem_;
     __ubuf__ typename L::DispatchUBLayout* ub_;
-    uint32_t core_, source_ = 0U, cursor_ = 0U, end_ = 0U;
-    bool bitmap_loaded_ = false;
+    uint32_t control_cursor_ = 0U, control_end_ = 0U;
 
 public:
-    __aicore__ inline void reset_token(layout::TokenLayout<> token, __ubuf__ uint8_t* reset) {
-        asc_copy_ub2gm_align(token.template get_base_ptr<__gm__ uint8_t>(), reset, L::kPayloadProbeCount, 32U,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512U, 32U);
-    }
-
     __aicore__ inline WorkspaceCleanup(__gm__ uint8_t* local, const layout::EPWorkspaceLayout<L>& mem,
                                        uint32_t rank, uint32_t core, __ubuf__ typename L::DispatchUBLayout* ub)
-        : local_(local), mem_(mem), ub_(ub), core_(core) {
-        if (core == 0U) {
-            source_ = rank ^ 8U;
-            end_ = 22U + uint32_t(kPlanAreaBytes / 512U);
-        } else if (core >= kReceiverBegin) {
-            const uint32_t receiver = core - kReceiverBegin;
-            source_ = receiver / 2U;
-            cursor_ = L::kCapacity * (receiver % 2U) / 2U;
-            end_ = L::kCapacity * (receiver % 2U + 1U) / 2U;
-        } else if (core >= kSenderCount) {
+        : local_(local), mem_(mem), ub_(ub) {
+        static_cast<void>(rank);
+        if (core >= kSenderCount && core < kReceiverBegin) {
             const uint32_t relay = core - kSenderCount;
-            source_ = rank ^ kRelayPairedRankBit;
-            cursor_ = L::kCapacity * relay / kRelayCount;
-            end_ = L::kCapacity * (relay + 1U) / kRelayCount;
+            control_cursor_ = kControlFrames * relay / kRelayCount;
+            control_end_ = kControlFrames * (relay + 1U) / kRelayCount;
         }
-        if (cursor_ < end_) {
-            ep16_fill_words_vf(ub_->reset_pattern[0], kEp16TokenSentinel, L::kTokenProbeCount * 8U);
+        if (control_cursor_ < control_end_) {
+            ep16_fill_words_vf(ub_->reset_pattern[0], kEp16TokenSentinel, 8U);
             asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID6);
             asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID6);
         }
     }
 
     __aicore__ inline bool step() {
-        if (cursor_ == end_) return false;
+        if (control_cursor_ >= control_end_) return false;
         auto* reset = reinterpret_cast<__ubuf__ uint8_t*>(ub_->reset_pattern);
-        if (core_ == 0U) {
-            if (!bitmap_loaded_) {
-                // The Count head can already be reset. Its immutable body
-                // retains the retired source BS, including an empty source.
-                // Unused plan suffixes were either seeded or cleared on the
-                // previous use of this bank, so they need no repeated write.
-                auto* length = math::advance_ptr<__gm__ uint8_t>(
-                    mem_.get_count_recv_ptr(local_, source_), offsetof(layout::CountFrame, card_tokens));
-                asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID6);
-                asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID6);
-                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_->bitmap), length, 1U, 32U,
-                                     0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U, 32U);
-                asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID6);
-                asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID6);
-                const uint32_t old_bs = math::min(ub_->bitmap[1], L::kCapacity);
-                end_ = 22U + math::ceil_div(old_bs, kPlanTokens);
-                bitmap_loaded_ = true;
-            }
-            const uint32_t stop = math::min(cursor_ + 8U, end_);
-            for (; cursor_ < stop; ++cursor_) {
-                auto* frame = cursor_ < L::kNumRanks
-                    ? reinterpret_cast<__gm__ uint8_t*>(mem_.get_count_recv_ptr(local_, cursor_))
-                    : (cursor_ < L::kNumRanks + 6U
-                        ? reinterpret_cast<__gm__ uint8_t*>(mem_.get_count_relay_ptr(local_, cursor_ - L::kNumRanks))
-                        : mem_.get_plan_ptr(local_, cursor_ - L::kNumRanks - 6U));
-                asc_copy_ub2gm_align(frame, reset, 1U, 32U,
-                                     asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U, 32U);
-            }
-        } else {
-            const bool mirror = core_ < kReceiverBegin;
-            if (!bitmap_loaded_) {
-                auto* frame = mem_.get_count_recv_ptr(local_, source_);
-                auto* bitmap = math::advance_ptr<__gm__ uint8_t>(
-                    frame, mirror ? offsetof(layout::CountFrame, card_tokens)
-                                  : offsetof(layout::CountFrame, card_bitmap));
-                const uint32_t bytes = mirror ? 32U : 64U;
-                asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID6);
-                asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID6);
-                asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub_->bitmap), bitmap, 1U, bytes,
-                                     0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
-                asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID6);
-                asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID6);
-                if (mirror) {
-                    end_ = math::min(end_, ub_->bitmap[1]);
-                    cursor_ = math::min(cursor_, end_);
-                }
-                bitmap_loaded_ = true;
-            }
-            if (mirror) {
-                const uint32_t stop = math::min(cursor_ + 8U, end_);
-                for (; cursor_ < stop; ++cursor_) {
-                    const auto token = mem_.get_mirror_buffer(local_).get_token_buffer(cursor_);
-                    reset_token(token, reset);
-                }
-                return cursor_ < end_;
-            }
-            for (uint32_t issued = 0U; cursor_ < end_ && issued < 8U;) {
-                const uint32_t bits = ub_->bitmap[cursor_ / 32U] >> (cursor_ % 32U);
-                if (!bits) {
-                    cursor_ = math::min((cursor_ / 32U + 1U) * 32U, end_);
-                    continue;
-                }
-                cursor_ = math::min(cursor_ + uint32_t(__builtin_ctz(bits)), end_);
-                if (cursor_ == end_) break;
-                const auto token = mem_.get_recv_buffer(local_).get_token_buffer(source_, cursor_);
-                reset_token(token, reset);
-                ++cursor_;
-                ++issued;
-            }
+        const uint32_t stop = math::min(control_cursor_ + 8U, control_end_);
+        for (; control_cursor_ < stop; ++control_cursor_) {
+            const uint32_t frame = control_cursor_;
+            auto* address = frame < L::kNumRanks
+                ? reinterpret_cast<__gm__ uint8_t*>(mem_.get_count_recv_ptr(local_, frame))
+                : reinterpret_cast<__gm__ uint8_t*>(mem_.get_count_relay_ptr(local_, frame - L::kNumRanks));
+            asc_copy_ub2gm_align(address, reset, 1U, 32U,
+                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 32U, 32U);
         }
-        return cursor_ < end_;
+        return control_cursor_ < control_end_;
     }
 
     __aicore__ inline void finish() {
@@ -187,6 +112,119 @@ __simd_vf__ inline void ep16_count_unready_probes_vf(__ubuf__ uint32_t* output, 
         asc_duplicate_scalar_merge(matches, 1U, unready);
         asc_reduce_sum(total, matches, all);
         asc_storealign(output + row * 8U, total, one);
+    }
+}
+
+template <class L>
+__simd_vf__ inline void ep16_count_unready_epoch_vf(__ubuf__ uint32_t* output, __ubuf__ uint32_t* packets,
+                                                    uint32_t rows, uint32_t stride_words, uint32_t epoch) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    uint32_t one_word = 1U;
+    const auto one = asc_update_mask_b32(one_word);
+    vector_int32_t lane = asc_arange(0);
+    vector_uint32_t index, tail_index;
+    asc_shiftleft_scalar(index, reinterpret_cast<vector_uint32_t&>(lane), int16_t(7), all);
+    asc_add_scalar(index, index, 127U, all);
+    asc_duplicate_scalar(tail_index, L::kEpochStampOffset / 4U, all);
+    const auto last_lane = asc_eq_scalar(lane, int32_t(L::kTokenProbeCount - 1U), all);
+    asc_select(index, tail_index, index, last_lane);
+    uint32_t probes = L::kTokenProbeCount;
+    const auto active = asc_update_mask_b32(probes);
+    for (uint32_t row = 0U; row < rows; ++row) {
+        vector_uint32_t values = asc_gather(packets + row * stride_words, index, active);
+        const auto mismatch = asc_ne_scalar(values, epoch, active);
+        vector_uint32_t matches, total;
+        asc_duplicate_scalar(matches, 0U, all);
+        asc_duplicate_scalar_merge(matches, 1U, mismatch);
+        asc_reduce_sum(total, matches, all);
+        asc_storealign(output + row * 8U, total, one);
+    }
+}
+
+__simd_vf__ inline void ep16_check_mirror_tails_vf(__ubuf__ uint32_t* result, __ubuf__ uint32_t* tails,
+                                                   uint32_t rows, uint32_t epoch) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    const auto active = asc_update_mask_b32(rows);
+    uint32_t one_word = 1U;
+    const auto one = asc_update_mask_b32(one_word);
+    vector_int32_t lane = asc_arange(0);
+    auto& lane_u = reinterpret_cast<vector_uint32_t&>(lane);
+    vector_uint32_t base, index, values, bits, ready_bits, skip_bits, zero, onev, sums;
+    asc_duplicate_scalar(zero, 0U, all);
+    asc_duplicate_scalar(onev, 1U, all);
+    asc_shiftleft_scalar(base, lane_u, int16_t(3), all);
+    asc_add_scalar(index, base, 7U, all);
+    values = asc_gather(tails, index, active);
+    const auto ready = asc_eq_scalar(values, epoch, active);
+    asc_add_scalar(index, base, 6U, all);
+    values = asc_gather(tails, index, ready);
+    const auto skip = asc_eq_scalar(values, 1U, ready);
+    asc_shiftleft(bits, onev, lane, all);
+    asc_select(ready_bits, bits, zero, ready);
+    asc_select(skip_bits, bits, zero, skip);
+    asc_shiftleft_scalar(skip_bits, skip_bits, int16_t(8), all);
+    asc_or(sums, ready_bits, skip_bits, all);
+    vector_uint32_t total;
+    asc_reduce_sum(total, sums, all);
+    asc_storealign(result, total, one);
+}
+
+template <class L>
+__simd_vf__ inline void ep16_seal_epoch_vf(__ubuf__ uint32_t* packets, uint32_t rows, uint32_t stride_words,
+                                           uint32_t epoch, uint32_t skip_mask) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    uint32_t one_word = 1U;
+    const auto one = asc_update_mask_b32(one_word);
+    uint32_t saved_words = L::kEpochSavedCount;
+    const auto saved_active = asc_update_mask_b32(saved_words);
+    vector_int32_t lane = asc_arange(0);
+    auto& lane_u = reinterpret_cast<vector_uint32_t&>(lane);
+    vector_uint32_t stamp_idx, saved_idx, idx_a, idx_b, epoch_vec;
+    asc_shiftleft_scalar(stamp_idx, lane_u, int16_t(7), all);
+    asc_add_scalar(stamp_idx, stamp_idx, 127U, all);
+    asc_add_scalar(idx_a, lane_u, L::kEpochSfPadBase / 4U, all);
+    asc_add_scalar(idx_b, lane_u, L::kEpochReservedBase / 4U - L::kEpochSfPadWords, all);
+    const auto use_a = asc_lt_scalar(lane, int32_t(L::kEpochSfPadWords), all);
+    asc_select(saved_idx, idx_a, idx_b, use_a);
+    asc_duplicate_scalar(epoch_vec, epoch, all);
+    for (uint32_t row = 0U; row < rows; ++row) {
+        const uint32_t row_base = row * stride_words;
+        vector_uint32_t row_stamp, row_saved, original;
+        asc_add_scalar(row_stamp, stamp_idx, row_base, all);
+        asc_add_scalar(row_saved, saved_idx, row_base, all);
+        original = asc_gather(packets, row_stamp, saved_active);
+        asc_scatter(packets, original, row_saved, saved_active);
+        asc_scatter(packets, epoch_vec, row_stamp, saved_active);
+        vector_uint32_t last_idx, skip_idx, skip_vec;
+        asc_duplicate_scalar(last_idx, row_base + L::kEpochStampOffset / 4U, all);
+        asc_duplicate_scalar(skip_idx, row_base + L::kEpochSkipOffset / 4U, all);
+        asc_duplicate_scalar(skip_vec, (skip_mask >> row) & 1U, all);
+        asc_scatter(packets, epoch_vec, last_idx, one);
+        asc_scatter(packets, skip_vec, skip_idx, one);
+    }
+}
+
+template <class L>
+__simd_vf__ inline void ep16_restore_epoch_vf(__ubuf__ uint32_t* packets, uint32_t rows, uint32_t stride_words) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    uint32_t saved_words = L::kEpochSavedCount;
+    const auto saved_active = asc_update_mask_b32(saved_words);
+    vector_int32_t lane = asc_arange(0);
+    auto& lane_u = reinterpret_cast<vector_uint32_t&>(lane);
+    vector_uint32_t stamp_idx, saved_idx, idx_a, idx_b;
+    asc_shiftleft_scalar(stamp_idx, lane_u, int16_t(7), all);
+    asc_add_scalar(stamp_idx, stamp_idx, 127U, all);
+    asc_add_scalar(idx_a, lane_u, L::kEpochSfPadBase / 4U, all);
+    asc_add_scalar(idx_b, lane_u, L::kEpochReservedBase / 4U - L::kEpochSfPadWords, all);
+    const auto use_a = asc_lt_scalar(lane, int32_t(L::kEpochSfPadWords), all);
+    asc_select(saved_idx, idx_a, idx_b, use_a);
+    for (uint32_t row = 0U; row < rows; ++row) {
+        const uint32_t row_base = row * stride_words;
+        vector_uint32_t row_stamp, row_saved, original;
+        asc_add_scalar(row_stamp, stamp_idx, row_base, all);
+        asc_add_scalar(row_saved, saved_idx, row_base, all);
+        original = asc_gather(packets, row_saved, saved_active);
+        asc_scatter(packets, original, row_stamp, saved_active);
     }
 }
 
@@ -361,156 +399,19 @@ __simd_callee__ inline void ep16_prefix_sum_regs(vector_uint32_t& values) {
     }
 }
 
-// Pair8 records retain the upstream ABI: masks at +0, eight weights at +32,
-// seven 64 B records per 512 B frame; the first mask is its readiness probe.
 template <class L>
-__simd_vf__ inline void Ep16PairMasksVF(__ubuf__ uint32_t* out, __ubuf__ uint32_t* routes,
-                                       uint32_t count, uint32_t ownFirst) {
-    const auto live = asc_update_mask_b32(count);
-    vector_int32_t lane = asc_arange(0);
-    vector_uint32_t source, dest, masks, bit;
-    asc_mul_scalar(source, reinterpret_cast<vector_uint32_t&>(lane), L::kTopK, live);
-    asc_shiftleft_scalar(dest, reinterpret_cast<vector_uint32_t&>(lane), int16_t(4), live);
-    asc_duplicate_scalar(masks, 0U, live);
-    for (uint16_t k = 0; k < L::kTopK; ++k) {
-        auto id = asc_gather(routes + k, source, live);
-        auto own = asc_and(asc_ge_scalar(id, ownFirst, live),
-                           asc_lt_scalar(id, ownFirst + L::kNumExperts / 2U, live), live);
-        asc_duplicate_scalar(bit, 0U, live);
-        asc_duplicate_scalar_merge(bit, 1U << (8U + k), asc_lt_scalar(id, L::kNumExperts, live));
-        asc_duplicate_scalar_merge(bit, 1U << k, own);
-        asc_or(masks, masks, bit, live);
-    }
-    asc_scatter(out, masks, dest, live);
-}
-
-template <class L>
-__aicore__ inline void Ep16PublishPairPlans(
-    __gm__ uint8_t* expert_scales, __gm__ uint8_t* pair8_plan,
-    __gm__ const uint64_t* peer_bases, uint32_t rank, uint32_t worker,
-    uint32_t bs, __ubuf__ typename L::ReceiverUBLayout* ub,
-    const layout::EPWorkspaceLayout<L>& mem) {
-    const uint32_t blocks = math::ceil_div(bs, kPlanTokens);
-    const uint32_t first = blocks * worker / L::kNumRanks;
-    const uint32_t end = blocks * (worker + 1U) / L::kNumRanks;
-    if (first == end) {
-        // Count publication still owns its frame before the next role reuses staging.
-        asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        return;
-    }
-    const uint32_t own_first = (rank >> 3U) * (L::kNumExperts / 2U);
-    // Independent scratch: the just-issued count DMA may still read
-    // its frame, and masks still read the original route array.
-    auto* span = ub->staging.counts.plans[0];
-    auto* routes = ub->staging.counts.routes;
-    ep16_fill_words_vf(reinterpret_cast<__ubuf__ uint32_t*>(span), 0U, (end - first) * 128U);
-    asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
-    for (uint32_t block = first; block < end; ++block) {
-        const uint32_t token = block * kPlanTokens;
-        const uint32_t count = math::min(kPlanTokens, bs - token);
-        auto* frame = span + (block - first) * 512U;
-        asc_copy_gm2ub_align(frame + 32U, expert_scales + uint64_t(token) * L::kWeightBytes,
-                             count, L::kWeightBytes, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kWeightBytes, kPlanRecordBytes);
-        Ep16PairMasksVF<L>(reinterpret_cast<__ubuf__ uint32_t*>(frame),
-                           routes + token * L::kTopK, count, own_first);
-    }
-    asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    const auto peer = reinterpret_cast<__gm__ uint8_t*>(peer_bases[rank ^ 8U]);
-    auto* wire = mem.get_plan_ptr(peer, first);
-    asc_copy_ub2gm_align(wire + 32U, span + 32U, end - first, 480U,
-                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512U, 512U);
-    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    asc_sync_data_barrier(mem_dsb_t::DSB_DDR);
-    asc_copy_ub2gm_align(wire, span, end - first, 32U,
-                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512U, 512U);
-    constexpr uint32_t records_bytes = kPlanRecordBytes * kPlanTokens;
-    const uint32_t full = math::min(end, bs / kPlanTokens) - first;
-    auto* own = pair8_plan + first * records_bytes;
-    if (full)
-        asc_copy_ub2gm_align(own, span, full, records_bytes,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, records_bytes, 512U);
-    if (full != end - first) {
-        const uint32_t tail = (bs % kPlanTokens) * kPlanRecordBytes;
-        asc_copy_ub2gm_align(own + full * records_bytes, span + full * 512U, 1U, tail,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, tail, tail);
-    }
-    // Following relay/receive work can immediately reuse this UB.
-    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-}
-
-template <class L>
-__aicore__ inline void Ep16CollectContiguousPairPlans(
-    __gm__ uint8_t* pair8_plan, uint64_t local, uint32_t worker, uint32_t bs,
-    __ubuf__ typename L::ReceiverUBLayout* ub,
-    const layout::EPWorkspaceLayout<L>& mem, WorkspaceCleanup<L>& cleanup) {
-    constexpr uint32_t full_bytes = kPlanTokens * kPlanRecordBytes;
-    constexpr uint32_t max_blocks =
-        math::ceil_div(math::ceil_div(L::kCapacity, kPlanTokens), kSenderCount);
-    static_assert(max_blocks <= L::kNumRanks);
-    static_assert(max_blocks * full_bytes <= sizeof(ub->staging));
-    const uint32_t blocks = math::ceil_div(bs, kPlanTokens);
-    const uint32_t first = blocks * worker / kSenderCount;
-    const uint32_t end = blocks * (worker + 1U) / kSenderCount;
-    if (first == end) return;
-    const uint32_t full_blocks = math::min(end, bs / kPlanTokens) - first;
-    const uint32_t first_token = first * kPlanTokens;
-    const uint32_t bytes = (math::min(bs, end * kPlanTokens) - first_token) * kPlanRecordBytes;
-    auto* base = reinterpret_cast<__gm__ uint8_t*>(local);
-    auto* incoming = mem.get_plan_ptr(base, first);
-    while (!ep16_try_count_flags<L>(reinterpret_cast<__gm__ layout::CountFrame*>(incoming),
-                                   end - first, &ub->control.count)) {
-        cleanup.step();
-    }
-    auto* packed = reinterpret_cast<__ubuf__ uint8_t*>(&ub->staging);
-    if (full_blocks)
-        asc_copy_gm2ub_align(packed, incoming, full_blocks, full_bytes, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 512U, full_bytes);
-    const uint32_t full_total = full_blocks * full_bytes;
-    const uint32_t tail = bytes - full_total;
-    if (tail)
-        asc_copy_gm2ub_align(packed + full_total, mem.get_plan_ptr(base, first + full_blocks),
-                             1U, tail, 0U, 0U, false,
-                             asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, tail, tail);
-    asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    asc_copy_ub2gm_align(pair8_plan + (L::kCapacity + first_token) * kPlanRecordBytes, packed, 1U, bytes,
-                         asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
-    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
-}
-
-template <class L>
-__aicore__ inline uint32_t Ep16NumTokensForSource(uint64_t local, uint32_t source,
-                                                  __ubuf__ typename L::ReceiverUBLayout* ub,
-                                                  const layout::EPWorkspaceLayout<L>& mem,
-                                                  WorkspaceCleanup<L>& cleanup) {
-    auto* frame = mem.get_count_recv_ptr(reinterpret_cast<__gm__ uint8_t*>(local), source);
-    while (!ep16_try_count_flags<L>(frame, 1U, &ub->control.count)) cleanup.step();
-    return ub->control.count.flags[0][0] >> kEp16CountTokenShift;
-}
-
-template <class L>
-__aicore__ inline void ep16_publish_counts(__gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
-                                           __gm__ uint8_t* pair8_plan,
+__aicore__ inline void ep16_publish_counts(__gm__ uint8_t* expert_ids,
                                            __gm__ const uint64_t* peer_bases, uint32_t rank, uint32_t core,
                                            const layout::EPWorkspaceLayout<L>& mem, uint32_t bs,
-                                           __ubuf__ typename L::ReceiverUBLayout* ub, WorkspaceCleanup<L>& cleanup) {
+                                           __ubuf__ typename L::DispatchUBLayout* ub, WorkspaceCleanup<L>& cleanup) {
     using Wire = typename L::Wire;
-    const uint32_t target = core - kSenderCount, paired = rank ^ kRelayPairedRankBit;
-    auto* counts = &ub->staging.counts;
-    auto* frame = reinterpret_cast<__ubuf__ uint8_t*>(&counts->frame);
+    const uint32_t target = core - kCountProducerBegin, paired = rank ^ kRelayPairedRankBit;
+    auto* counts = &ub->workspace.receiver.staging.counts;
+    auto* frame = reinterpret_cast<__ubuf__ uint8_t*>(&ub->count_frame);
     ep16_read_routes<L>(reinterpret_cast<uint64_t>(expert_ids), counts->routes, bs);
     asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
     asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
-    ep16_prepare_count_frame_vf<L>(counts->routes, bs, target, &counts->frame);
+    ep16_prepare_count_frame_vf<L>(counts->routes, bs, target, &ub->count_frame);
     const bool cross = Wire::is_two_hop(rank, target);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -519,18 +420,18 @@ __aicore__ inline void ep16_publish_counts(__gm__ uint8_t* expert_ids, __gm__ ui
                          : mem.get_count_recv_ptr(reinterpret_cast<__gm__ uint8_t*>(peer_bases[target]), rank);
     asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(output), frame, 1U, 512U,
                          asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, sizeof(layout::CountFrame), sizeof(layout::CountFrame));
-    Ep16PublishPairPlans<L>(expert_scales, pair8_plan, peer_bases, rank, target, bs, ub, mem);
+    // 源帧独立保留，后续 relay/receiver 可与 Count DMA 重叠。
 }
 
 template <class L>
 __aicore__ inline void ep16_forward_counts(__gm__ const uint64_t* peer_bases, uint64_t local, uint32_t rank,
                                            uint32_t core, const layout::EPWorkspaceLayout<L>& mem,
-                                           __ubuf__ typename L::ReceiverUBLayout* ub, WorkspaceCleanup<L>& cleanup) {
+                                           __ubuf__ typename L::DispatchUBLayout* ub, WorkspaceCleanup<L>& cleanup) {
     using Wire = typename L::Wire;
-    const uint32_t index = core - kCountProducerEnd, paired = rank ^ kRelayPairedRankBit;
+    const uint32_t index = core - kCountRelayBegin, paired = rank ^ kRelayPairedRankBit;
     auto* incoming = mem.get_count_relay_ptr(reinterpret_cast<__gm__ uint8_t*>(local), index);
-    auto* frame = reinterpret_cast<__ubuf__ uint8_t*>(&ub->staging.counts.frame);
-    while (!ep16_try_count_flags<L>(incoming, 1U, &ub->control.count)) {
+    auto* frame = reinterpret_cast<__ubuf__ uint8_t*>(&ub->count_frame);
+    while (!ep16_try_count_flags<L>(incoming, 1U, &ub->workspace.receiver.control.count)) {
         cleanup.step();
     }
     asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
@@ -545,18 +446,21 @@ __aicore__ inline void ep16_forward_counts(__gm__ const uint64_t* peer_bases, ui
     asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
     asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(output), frame, 1U, 512U,
                          asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, sizeof(layout::CountFrame), sizeof(layout::CountFrame));
-    asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID0);
-    asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    // count_frame 不再写入，完成同步统一由 kernel 尾部处理。
 }
 
+template <uint32_t Hidden>
 __simd_vf__ inline void ep16_compute_products_vf(__ubuf__ float* maximum, __ubuf__ float* products,
-                                                 __ubuf__ bfloat16_t* token, __ubuf__ float* smooth, uint32_t count) {
+                                                 __ubuf__ bfloat16_t* token, __ubuf__ float* smooth) {
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_float total;
     asc_duplicate_scalar(total, 0.0f, all);
-    for (uint32_t offset = 0U; offset < count; offset += 64U) {
-        uint32_t remaining = count - offset;
-        const auto active = asc_update_mask_b32(remaining);
+    for (uint32_t offset = 0U; offset < Hidden; offset += 64U) {
+        auto active = all;
+        if constexpr (Hidden % 64U != 0U) {
+            uint32_t remaining = Hidden - offset;
+            active = asc_update_mask_b32(remaining);
+        }
         vector_bfloat16_t source;
         vector_float input, coeff, product, absolute;
         asc_loadalign_unpack(source, token + offset);
@@ -564,7 +468,7 @@ __simd_vf__ inline void ep16_compute_products_vf(__ubuf__ float* maximum, __ubuf
         asc_loadalign(coeff, smooth + offset);
         asc_mul(product, input, coeff, active);
         asc_storealign(products + offset, product, active);
-        asc_duplicate_scalar(absolute, 0.0f, all);
+        if constexpr (Hidden % 64U != 0U) asc_duplicate_scalar(absolute, 0.0f, all);
         asc_abs(absolute, product, active);
         // Zero tail values cannot discard a maximum from an earlier block.
         asc_max(total, total, absolute, all);
@@ -574,14 +478,21 @@ __simd_vf__ inline void ep16_compute_products_vf(__ubuf__ float* maximum, __ubuf
     uint32_t one = 1U;
     asc_storealign(maximum, reduced, asc_update_mask_b32(one));
 }
-__simd_vf__ inline void ep16_quantize_products_vf(__ubuf__ int8_t* output, __ubuf__ float* products, float alpha,
-                                                  uint32_t count) {
+template <uint32_t Hidden>
+__simd_vf__ inline void ep16_quantize_products_vf(__ubuf__ int8_t* output, __ubuf__ float* products, float alpha) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
     const auto halves = asc_create_mask_b16(PAT_ALL);
-    for (uint32_t offset = 0U; offset < count; offset += 64U) {
-        uint32_t remaining = count - offset;
-        const auto active = asc_update_mask_b32(remaining);
-        uint32_t lanes = count - offset < 64U ? count - offset : 64U;
-        const auto packed = asc_update_mask_b16(lanes);
+    uint32_t full_lanes = 64U;
+    const auto full_pack = asc_update_mask_b16(full_lanes);
+    for (uint32_t offset = 0U; offset < Hidden; offset += 64U) {
+        auto active = all;
+        auto packed = full_pack;
+        if constexpr (Hidden % 64U != 0U) {
+            uint32_t remaining = Hidden - offset;
+            uint32_t lanes = math::min(remaining, 64U);
+            active = asc_update_mask_b32(remaining);
+            packed = asc_update_mask_b16(lanes);
+        }
         vector_float values;
         vector_int32_t rounded;
         vector_half fp16;
@@ -591,9 +502,6 @@ __simd_vf__ inline void ep16_quantize_products_vf(__ubuf__ int8_t* output, __ubu
         asc_mul_scalar(values, values, alpha, active);
         asc_float2int32_rn_sat(rounded, values, active);
         asc_int322float_rn(values, rounded, active);
-        asc_mul_scalar(values, values, 1.0f / 131072.0f, active);
-        asc_mul_scalar(values, values, 1.0f, active);
-        asc_mul_scalar(values, values, 131072.0f, active);
         asc_float2half_rn(fp16, values, active, ASC_POSITION_EVEN);
         asc_half2int8_rz_sat(int8, fp16, halves, ASC_POSITION_EVEN);
         asc_pack_to_low(packed_values, reinterpret_cast<vector_uint32_t&>(int8));
@@ -609,8 +517,12 @@ __aicore__ inline void ep16_read_local_field(__gm__ uint8_t* input, __ubuf__ uin
 }
 
 template <class L>
-__aicore__ inline void ep16_prefetch_bf16(__gm__ uint8_t* x, __ubuf__ typename L::SenderUB* ub, uint32_t token) {
+__aicore__ inline void ep16_prefetch_bf16(__gm__ uint8_t* x, __ubuf__ typename L::SenderUB* ub, uint32_t token,
+                                         bool reused = false) {
     const auto lane = token & 1U;
+    // Input is retired when products are materialized, independently of
+    // every MTE3 consumer of the quantized packet slots.
+    if (reused) asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane + 2U));
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(ub->input[lane]),
                          math::advance_ptr<__gm__ uint8_t>(x, uint64_t(token) * L::kHiddenElems * 2U),
                          1U, L::kHiddenElems * 2U, 0U, 0U, false,
@@ -620,10 +532,19 @@ __aicore__ inline void ep16_prefetch_bf16(__gm__ uint8_t* x, __ubuf__ typename L
 }
 
 template <class L>
+__aicore__ inline void ep16_read_packet_tails(__ubuf__ uint32_t* output, __gm__ uint8_t* packet, uint32_t rows) {
+    // Read each mirror token's 32 B tail block (skip flag and epoch stamp).
+    asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(output), packet + L::kMirrorTailOffset,
+                         rows, 32U, 0U, 0U, false,
+                         asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kTokenGmStride, 32U);
+}
+
+template <class L>
 __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expert_ids,
                                          __gm__ uint8_t* input_scales, __gm__ const uint64_t* peer_bases, uint32_t rank,
                                          uint32_t core, const layout::EPWorkspaceLayout<L>& mem, uint32_t bs,
-                                         __ubuf__ typename L::SenderUB* ub, WorkspaceCleanup<L>& cleanup) {
+                                         __ubuf__ typename L::SenderUB* ub, WorkspaceCleanup<L>& cleanup,
+                                         uint32_t epoch) {
     using Wire = typename L::Wire;
     const uint32_t each = bs / kSenderCount, extra = bs % kSenderCount;
     const uint32_t first_token = core * each + math::min(core, extra);
@@ -650,7 +571,8 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
     }
     const layout::UbTokenBuffer<L> tokens(math::advance_ptr<void>(ub->tokens[0], 0U), 1U, kLocalBatchTokens);
-    uint32_t pending_slots = 0U;
+    // 每个 token 单独提交；完成事件按槽组记录，复用时才等待。
+    uint32_t armed_groups = 0U;
     // Initialize each slot once; MTE3 completion protects every later reuse.
     for (uint32_t slot = 0U; slot < num_tokens && slot < kLocalBatchTokens; ++slot)
         ep16_fill_words_vf(
@@ -664,51 +586,57 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
     uint32_t next_slot = 0U;
     for (uint32_t token = first_token; token < first_token + num_tokens; ++token) {
         if constexpr (L::kInputMode == layout::InputMode::SharedSmoothInt8)
-            if (token + 1U < first_token + num_tokens) ep16_prefetch_bf16<L>(x, ub, token + 1U);
+            if (token + 1U < first_token + num_tokens)
+                ep16_prefetch_bf16<L>(x, ub, token + 1U, token + 1U >= first_token + 2U);
         cleanup.step();
-        uint32_t direct_targets[L::kTopK], direct_count = 0U;
-        uint32_t trailer_experts[8], expert_ordinals[8], duplicate_cards = 0U, relay_targets = 0U;
-        for (uint32_t k = 0U; k < 8U; ++k) {
-            trailer_experts[k] = Wire::kInvalidExpertId;
-            expert_ordinals[k] = Wire::kInvalidExpertOrdinal;
-        }
-        {
-            uint32_t destinations = 0U;
-            for (uint32_t k = 0U; k < L::kTopK; ++k) {
-                const uint32_t expert = routes[token * L::kTopK + k];
-                if (expert >= L::kNumExperts) {
-                    trailer_experts[k] = Wire::kInvalidExpertId;
-                    continue;
+        uint32_t direct_mask = 0U;
+        // Retain packed words across the slot wait, with one ordinal for
+        // every valid TopK occurrence, including repeated destination cards.
+        uint32_t trailer_experts[4], expert_ordinals[4];
+        uint32_t duplicate_cards = 0U, relay_targets = 0U, destinations = 0U;
+        for (uint32_t word = 0U; word < 4U; ++word) {
+            uint32_t ids = 0U, ordinals = 0U;
+            for (uint32_t half = 0U; half < 2U; ++half) {
+                const uint32_t k = word * 2U + half;
+                const uint32_t expert =
+                    k < L::kTopK ? routes[token * L::kTopK + k] : Wire::kInvalidExpertId;
+                uint32_t id = Wire::kInvalidExpertId, ordinal = Wire::kInvalidExpertOrdinal;
+                if (expert < L::kNumExperts) {
+                    id = expert;
+                    ordinal = seen[expert]++;
+                    const uint32_t dest = expert / L::kExpertsPerRank, bit = 1U << dest;
+                    if (destinations & bit) {
+                        duplicate_cards |= bit;
+                    } else {
+                        destinations |= bit;
+                        if (Wire::is_two_hop(rank, dest)) relay_targets |= bit;
+                        else direct_mask |= bit;
+                    }
                 }
-                trailer_experts[k] = expert;
-                // Every TopK occurrence gets its expert row before card deduplication.
-                expert_ordinals[k] = seen[expert]++;
-                const uint32_t dest = expert / L::kExpertsPerRank, bit = 1U << dest;
-                if (destinations & bit) { duplicate_cards |= bit; continue; }
-                destinations |= bit;
-                if (Wire::is_two_hop(rank, dest)) relay_targets |= bit;
-                if (!Wire::is_two_hop(rank, dest))
-                    direct_targets[direct_count++] = dest;
+                ids |= id << (half * 16U);
+                ordinals |= ordinal << (half * 16U);
             }
+            trailer_experts[word] = ids;
+            expert_ordinals[word] = ordinals;
         }
         const uint32_t slot = next_slot++ % kLocalBatchTokens;
+        const uint32_t group = slot / kSenderGroupSlots;
         const auto packet = tokens.get_token_buffer(slot);
-        if (pending_slots & (1U << slot)) {
-            // Scalar replaces the identity before MTE2 loads the
-            // payload, so the slot's completion must gate Scalar itself.
-            asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
-            pending_slots &= ~(1U << slot);
+        if (slot % kSenderGroupSlots == 0U && (armed_groups & (1U << group))) {
+            // 该组的上一轮副本完成后，才可重写其第一个槽。
+            asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(group));
+            armed_groups &= ~(1U << group);
         }
         // The slot is retired before its new identity or payload is written.
         {
             auto* ordinals = packet.template get_expert_ordinals_ptr<__ubuf__ uint32_t>();
             for (uint32_t p = 0U; p < 4U; ++p)
-                ordinals[p] = expert_ordinals[p * 2U] | (expert_ordinals[p * 2U + 1U] << 16U);
+                ordinals[p] = expert_ordinals[p];
         }
         {
             auto* ids = packet.template get_expert_ids_ptr<__ubuf__ uint32_t>();
             for (uint32_t p = 0U; p < 4U; ++p)
-                ids[p] = trailer_experts[p * 2U] | (trailer_experts[p * 2U + 1U] << 16U);
+                ids[p] = trailer_experts[p];
             *packet.template get_global_id_ptr<__ubuf__ uint32_t>() = rank * L::kCapacity + token;
             packet.template get_global_id_ptr<__ubuf__ uint32_t>()[1U] = duplicate_cards;
             packet.template get_global_id_ptr<__ubuf__ uint32_t>()[2U] = relay_targets;
@@ -721,8 +649,9 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
             auto* products = ub->products;
             auto* scalar = ub->scalar;
             auto* quantized = packet.template get_hidden_ptr<__ubuf__ int8_t>();
-            ep16_compute_products_vf(scalar, products, reinterpret_cast<__ubuf__ bfloat16_t*>(ub->input[lane]), ub->smooth,
-                                     L::kHiddenElems);
+            ep16_compute_products_vf<L::kHiddenElems>(
+                scalar, products, reinterpret_cast<__ubuf__ bfloat16_t*>(ub->input[lane]), ub->smooth);
+            asc_sync_notify(PIPE_V, PIPE_MTE2, static_cast<event_t>(lane + 2U));
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             const float maximum = scalar[0];
@@ -733,10 +662,8 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
             if (maximum == 0.0f)
                 ep16_fill_words_vf(reinterpret_cast<__ubuf__ uint32_t*>(quantized), 0U, L::kHiddenElems / 4U);
             else
-                ep16_quantize_products_vf(quantized, products, alpha, L::kHiddenElems);
+                ep16_quantize_products_vf<L::kHiddenElems>(quantized, products, alpha);
             *packet.template get_sf_ptr<__ubuf__ float>() = dequant;
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
         } else {
             ep16_read_local_field(math::advance_ptr<__gm__ uint8_t>(x, static_cast<uint64_t>(token) * L::kHiddenBytes),
                                   packet.template get_hidden_ptr<__ubuf__ uint8_t>(), L::kHiddenBytes);
@@ -745,38 +672,58 @@ __aicore__ inline void ep16_send_packets(__gm__ uint8_t* x, __gm__ uint8_t* expe
                     math::advance_ptr<__gm__ uint8_t>(input_scales, static_cast<uint64_t>(token) * L::kScaleBytes),
                     packet.template get_sf_ptr<__ubuf__ uint8_t>(), L::kScaleBytes);
         }
-        asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
-        asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
-        {
-            // Scalar publishes routing identity for every emitted token.
-            asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        if constexpr (L::kInputMode != layout::InputMode::SharedSmoothInt8) {
+            // Only the FP8 path loads the packet payload through MTE2.
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, static_cast<event_t>(slot));
         }
-        for (uint32_t k = 0U; k < direct_count; ++k) {
-            const uint32_t target = direct_targets[k];
-            const auto output = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[target]))
-                                    .get_token_buffer(rank, token);
-            asc_copy_ub2gm_align(output.template get_base_ptr<__gm__ uint8_t>(),
-                                 packet.template get_base_ptr<__ubuf__ uint8_t>(), 1U, L::kTokenWireBytes,
-                                 asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, L::kTokenWireBytes, L::kTokenWireBytes);
+        // 当前 token 的 payload 就绪后立即封包、发送，不等待其它 token。
+        if constexpr (L::kInputMode != layout::InputMode::SharedSmoothInt8) {
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
-        constexpr uint32_t kRows = kLocalBatchTokens / 2U;
-        if ((slot + 1U) % kRows == 0U || token + 1U == first_token + num_tokens) {
-            const uint32_t base = slot / kRows * kRows;
-            const uint32_t rows = slot + 1U - base;
-            const auto output = mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired]))
-                                    .get_token_buffer(token + 1U - rows);
-            asc_copy_ub2gm_align(output.template get_base_ptr<__gm__ uint8_t>(), ub->tokens[base],
-                                 rows, L::kTokenWireBytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+        ep16_seal_epoch_vf<L>(reinterpret_cast<__ubuf__ uint32_t*>(ub->tokens[slot]), 1U,
+                              L::kTokenUbStride / 4U, epoch, uint32_t(relay_targets == 0U));
+        asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
+        const auto mirror =
+            mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[paired])).get_token_buffer(token);
+        if (relay_targets) {
+            asc_copy_ub2gm_align(mirror.template get_base_ptr<__gm__ uint8_t>(), ub->tokens[slot],
+                                 1U, L::kTokenWireBytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
                                  L::kTokenGmStride, L::kTokenUbStride);
-            for (uint32_t row = base; row <= slot; ++row) {
-                asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(row));
-                pending_slots |= 1U << row;
-            }
+        } else {
+            asc_copy_ub2gm_align(
+                math::advance_ptr<__gm__ uint8_t>(mirror.template get_base_ptr<__gm__ uint8_t>(),
+                                                  L::kMirrorTailOffset),
+                ub->tokens[slot] + L::kMirrorTailOffset,
+                1U, 32U, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                L::kTokenGmStride, L::kTokenUbStride);
+        }
+        for (uint32_t dests = direct_mask; dests; dests &= dests - 1U) {
+            const uint32_t target = uint32_t(__builtin_ctz(dests));
+            const auto dst = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peer_bases[target]))
+                                 .get_token_buffer(rank, token);
+            asc_copy_ub2gm_align(dst.template get_base_ptr<__gm__ uint8_t>(), ub->tokens[slot],
+                                 1U, L::kTokenWireBytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                 L::kTokenGmStride, L::kTokenUbStride);
+        }
+        // 当前组最后一个 token 提交后记录完成事件，末尾不满一组时也要记录。
+        if ((slot + 1U) % kSenderGroupSlots == 0U || token + 1U == first_token + num_tokens) {
+            asc_sync_notify(PIPE_MTE3, PIPE_S, static_cast<event_t>(group));
+            armed_groups |= 1U << group;
         }
     }
-    for (uint32_t slot = 0U; slot < kLocalBatchTokens; ++slot)
-        if (pending_slots & (1U << slot)) asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(slot));
+    if constexpr (L::kInputMode == layout::InputMode::SharedSmoothInt8)
+        for (uint32_t token = first_token + num_tokens - math::min(num_tokens, 2U);
+             token < first_token + num_tokens; ++token)
+            asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>((token & 1U) + 2U));
+    // 退出前完成所有槽组的单 token 副本。
+    for (uint32_t group = 0U; group < kLocalBatchTokens / kSenderGroupSlots; ++group)
+        if (armed_groups & (1U << group))
+            asc_sync_wait(PIPE_MTE3, PIPE_S, static_cast<event_t>(group));
 }
 
 template <class L>
@@ -784,8 +731,8 @@ __aicore__ inline void ep16_relay_packet_tiles(__gm__ const uint64_t* peers, uin
                                                const layout::EPWorkspaceLayout<L>& mem,
                                                uint32_t first, uint32_t count,
                                                __ubuf__ typename L::SenderUB* ub,
-                                               WorkspaceCleanup<L>& cleanup) {
-    constexpr uint32_t kTile = kLocalBatchTokens / 2U, kBytes = L::kSlotBytes;
+                                               WorkspaceCleanup<L>& cleanup, uint32_t epoch) {
+    constexpr uint32_t kTile = kRelayTileRows, kBytes = L::kSlotBytes;
     static_assert(kTile <= 8U && L::kTokenUbStride == kBytes);
     const auto mirror = mem.get_mirror_buffer(reinterpret_cast<__gm__ uint8_t*>(peers[rank]));
     uint32_t next = 0U, active = 0U;
@@ -802,7 +749,25 @@ __aicore__ inline void ep16_relay_packet_tiles(__gm__ const uint64_t* peers, uin
             asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
             asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
-            for (uint32_t todo = pending; todo;) {
+            ep16_read_packet_tails<L>(ub->state.packet_tails[0],
+                                      mirror.get_token_buffer(token).template get_base_ptr<__gm__ uint8_t>(), rows);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            ep16_check_mirror_tails_vf(ub->state.poll.result,
+                reinterpret_cast<__ubuf__ uint32_t*>(ub->state.packet_tails[0]), rows, epoch);
+            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+            const uint32_t tail_state = ub->state.poll.result[0];
+            const uint32_t ready_tail = tail_state & pending;
+            const uint32_t skip = (tail_state >> 8U) & ready_tail;
+            pending &= ~skip;
+            const uint32_t load_mask = ready_tail & ~skip;
+            if (!load_mask) continue;
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID0);
+            asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID0);
+            for (uint32_t todo = load_mask; todo;) {
                 const uint32_t row = uint32_t(__builtin_ctz(todo));
                 uint32_t run = 1U;
                 while (row + run < rows && (todo & (1U << (row + run)))) ++run;
@@ -815,19 +780,18 @@ __aicore__ inline void ep16_relay_packet_tiles(__gm__ const uint64_t* peers, uin
             }
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
             asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            // Test all chunks in the payload snapshot that will be
-            // forwarded. Later attempts only reload the remaining rows.
-            ep16_count_unready_probes_vf(ub->state.poll.result,
-                reinterpret_cast<__ubuf__ uint32_t*>(ub->tokens[base]), rows,
-                L::kTokenProbeCount, kBytes / 4U, L::kProbeWordShift, pending);
+            // The tail admitted these rows; verify every segment stamp in the
+            // loaded snapshot before forwarding.
+            ep16_count_unready_epoch_vf<L>(ub->state.poll.result,
+                reinterpret_cast<__ubuf__ uint32_t*>(ub->tokens[base]), rows, kBytes / 4U, epoch);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
             asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            static_assert(kTile == 4U);
-            uint64_t by_row = 0U;
+            static_assert(kTile == 4U || kTile == 8U);
+            uint64_t by_row = 0U, by_row_high = 0U;
             uint32_t destinations = 0U;
-            for (uint32_t todo = pending; todo; todo &= todo - 1U) {
+            for (uint32_t todo = load_mask; todo; todo &= todo - 1U) {
                 const uint32_t row = uint32_t(__builtin_ctz(todo));
                 if (ub->state.poll.result[row * 8U]) continue;
                 pending &= ~(1U << row);
@@ -835,13 +799,22 @@ __aicore__ inline void ep16_relay_packet_tiles(__gm__ const uint64_t* peers, uin
                     L::kHiddenElems, L::kInputMode, math::advance_ptr<uint8_t>(ub->tokens[base + row], 0U));
                 const uint32_t mask = packet.template get_global_id_ptr<__ubuf__ uint32_t>()[2U];
                 destinations |= mask;
-                by_row |= uint64_t(mask) << (row * 16U);
+                if constexpr (kTile == 4U) {
+                    by_row |= uint64_t(mask) << (row * 16U);
+                } else {
+                    if (row < 4U) by_row |= uint64_t(mask) << (row * 16U);
+                    else by_row_high |= uint64_t(mask) << ((row - 4U) * 16U);
+                }
             }
             for (uint32_t dests = destinations; dests; dests &= dests - 1U) {
                 const uint32_t target = uint32_t(__builtin_ctz(dests));
                 const uint64_t column = (by_row >> target) & 0x0001000100010001ULL;
                 // Gather one bit per row; the high 16-bit digit has no carries.
                 uint32_t todo = uint32_t((column * 0x0001000200040008ULL) >> 48U);
+                if constexpr (kTile == 8U) {
+                    const uint64_t high_column = (by_row_high >> target) & 0x0001000100010001ULL;
+                    todo |= uint32_t((high_column * 0x0001000200040008ULL) >> 48U) << 4U;
+                }
                 const auto out = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(peers[target]));
                 while (todo) {
                     const uint32_t row = uint32_t(__builtin_ctz(todo));
@@ -867,7 +840,8 @@ __aicore__ inline void ep16_relay_packet_tiles(__gm__ const uint64_t* peers, uin
 template <class L>
 __aicore__ inline void ep16_relay_packets(__gm__ const uint64_t* peer_bases, uint32_t rank, uint32_t core,
                                           const layout::EPWorkspaceLayout<L>& mem,
-                                          __ubuf__ typename L::SenderUB* ub, WorkspaceCleanup<L>& cleanup) {
+                                          __ubuf__ typename L::SenderUB* ub, WorkspaceCleanup<L>& cleanup,
+                                          uint32_t epoch) {
     const uint32_t relay_core = core - kSenderCount;
     // Partition the paired source's actual length, including empty sources.
     auto* source_count = mem.get_count_recv_ptr(reinterpret_cast<__gm__ uint8_t*>(peer_bases[rank]),
@@ -879,7 +853,7 @@ __aicore__ inline void ep16_relay_packets(__gm__ const uint64_t* peer_bases, uin
     const uint32_t first_token = relay_core * each + math::min(relay_core, extra);
     const uint32_t num_tokens = each + static_cast<uint32_t>(relay_core < extra);
     if (!num_tokens) return;
-    ep16_relay_packet_tiles<L>(peer_bases, rank, mem, first_token, num_tokens, ub, cleanup);
+    ep16_relay_packet_tiles<L>(peer_bases, rank, mem, first_token, num_tokens, ub, cleanup, epoch);
 }
 
 template <class L>
@@ -1009,83 +983,108 @@ template <class L>
 __simd_vf__ inline void ep16_expand_batch_vf(__ubuf__ uint8_t* packets, __ubuf__ uint32_t* prefix,
                                              __ubuf__ uint32_t* ready,
                                              __ubuf__ uint32_t* rows, __ubuf__ uint32_t* meta,
-                                             uint32_t count, uint32_t rank, bool unique = false) {
+                                             uint32_t count, uint32_t expert_bias, bool unique) {
     const auto all = asc_create_mask_b32(PAT_ALL);
     vector_int32_t lane = asc_arange(0);
+    auto& lanes = reinterpret_cast<vector_uint32_t&>(lane);
     uint32_t words = count * L::kTopK;
     const auto active = asc_update_mask_b32(words);
-    vector_uint32_t batch_token, token_base, packet_base, k;
-    asc_mul_scalar(batch_token, reinterpret_cast<vector_uint32_t&>(lane),
-                   ((1U << 20U) + L::kTopK - 1U) / L::kTopK, all);
-    asc_shiftright_scalar(batch_token, batch_token, int16_t(20), all);
-    asc_mul_scalar(token_base, batch_token, L::kTopK, all);
-    asc_sub(k, reinterpret_cast<vector_uint32_t&>(lane), token_base, all);
-    asc_mul_scalar(packet_base, batch_token, 8U, all);
-    asc_add_scalar(packet_base, packet_base, 1U, all);
-    packet_base = asc_gather(ready, packet_base, active);
-    asc_mul_scalar(packet_base, packet_base, L::kTokenUbStride / 4U, all);
-    vector_uint32_t word, shift, route, local, card, index, zero, one, low, invalid, current, row,
-        source, expert_ordinal, token;
+    vector_uint32_t zero, k, slot;
     asc_duplicate_scalar(zero, 0U, all);
-    asc_duplicate_scalar(one, 1U, all);
-    asc_duplicate_scalar(low, 0xFFFFU, all);
-    asc_duplicate_scalar(invalid, UINT32_MAX, all);
-    asc_shiftright_scalar(word, k, int16_t(1), all);
-    asc_add(word, word, packet_base, all);
-    auto* ids = reinterpret_cast<__ubuf__ uint32_t*>(
-        packets + L::Wire::kExpertIdPhysical);
-    route = asc_gather(ids, word, active);
-    asc_and(shift, k, one, all);
-    asc_shiftleft_scalar(shift, shift, int16_t(4), all);
-    asc_shiftright(route, route, reinterpret_cast<vector_int32_t&>(shift), all);
-    asc_and(route, route, low, all);
-    auto* global_ids = reinterpret_cast<__ubuf__ uint32_t*>(
-        packets + L::Wire::kGlobalIdPhysical);
-    vector_uint32_t global_id;
-    global_id = asc_gather(global_ids, packet_base, active);
-    if constexpr ((L::kCapacity & (L::kCapacity - 1U)) == 0U) {
-        asc_shiftright_scalar(source, global_id, int16_t(layout::ceil_log2(L::kCapacity)), all);
-    } else {
-        // global_id < 16*M: the reciprocal is exact throughout the supported domain.
-        asc_mul_scalar(source, global_id, ((1U << 24U) + L::kCapacity - 1U) / L::kCapacity, all);
-        asc_shiftright_scalar(source, source, int16_t(24), all);
+    {
+        vector_uint32_t batch_token;
+        if constexpr (L::kTopK == 1U) {
+            batch_token = lanes;
+            k = zero;
+        } else if constexpr ((L::kTopK & (L::kTopK - 1U)) == 0U) {
+            vector_uint32_t mask;
+            asc_duplicate_scalar(mask, L::kTopK - 1U, all);
+            asc_and(k, lanes, mask, all);
+            asc_shiftright_scalar(batch_token, lanes, int16_t(layout::ceil_log2(L::kTopK)), all);
+        } else {
+            vector_uint32_t token_base;
+            asc_mul_scalar(batch_token, lanes, ((1U << 20U) + L::kTopK - 1U) / L::kTopK, all);
+            asc_shiftright_scalar(batch_token, batch_token, int16_t(20), all);
+            asc_mul_scalar(token_base, batch_token, L::kTopK, all);
+            asc_sub(k, lanes, token_base, all);
+        }
+        asc_shiftleft_scalar(slot, batch_token, int16_t(3), all);
     }
-    asc_mul_scalar(token, source, L::kCapacity, all);
-    asc_sub(token, global_id, token, all);
-    asc_shiftright_scalar(word, k, int16_t(1), all);
-    asc_add(word, word, packet_base, all);
-    auto* ordinals = reinterpret_cast<__ubuf__ uint32_t*>(
-        packets + L::Wire::kExpertOrdinalPhysical);
-    expert_ordinal = asc_gather(ordinals, word, active);
-    asc_shiftright(expert_ordinal, expert_ordinal, reinterpret_cast<vector_int32_t&>(shift), all);
-    asc_and(expert_ordinal, expert_ordinal, low, all);
-    const auto valid = asc_lt_scalar(route, L::kNumExperts, active);
-    asc_mul_scalar(card, route, ((1U << 20U) + L::kExpertsPerRank - 1U) / L::kExpertsPerRank, all);
-    asc_shiftright_scalar(card, card, int16_t(20), all);
-    const auto here = asc_eq_scalar(card, rank, valid);
-    asc_add_scalar(local, route, 0U - rank * L::kExpertsPerRank, all);
+
+    vector_uint32_t source, token, local, ordinal;
+    {
+        vector_uint32_t packet_base = asc_gather(ready, slot, active);
+        asc_mul_scalar(packet_base, packet_base, L::kTokenUbStride / 4U, all);
+        auto* global_ids = reinterpret_cast<__ubuf__ uint32_t*>(packets + L::Wire::kGlobalIdPhysical);
+        const vector_uint32_t global_id = asc_gather(global_ids, packet_base, active);
+        if constexpr (L::kCapacity == 1U) {
+            source = global_id;
+            token = zero;
+        } else if constexpr ((L::kCapacity & (L::kCapacity - 1U)) == 0U) {
+            vector_uint32_t mask;
+            asc_duplicate_scalar(mask, L::kCapacity - 1U, all);
+            asc_and(token, global_id, mask, all);
+            asc_shiftright_scalar(source, global_id, int16_t(layout::ceil_log2(L::kCapacity)), all);
+        } else {
+            // global_id < 16*M: the reciprocal is exact throughout the supported domain.
+            asc_mul_scalar(source, global_id, ((1U << 24U) + L::kCapacity - 1U) / L::kCapacity, all);
+            asc_shiftright_scalar(source, source, int16_t(24), all);
+            asc_mul_scalar(token, source, L::kCapacity, all);
+            asc_sub(token, global_id, token, all);
+        }
+
+        vector_uint32_t word = packet_base;
+        if constexpr (L::kTopK > 2U) {
+            asc_shiftright_scalar(word, k, int16_t(1), all);
+            asc_add(word, word, packet_base, all);
+        }
+        auto* ids = reinterpret_cast<__ubuf__ uint32_t*>(packets + L::Wire::kExpertIdPhysical);
+        auto* ordinals = reinterpret_cast<__ubuf__ uint32_t*>(packets + L::Wire::kExpertOrdinalPhysical);
+        vector_uint32_t route = asc_gather(ids, word, active);
+        ordinal = asc_gather(ordinals, word, active);
+        if constexpr (L::kTopK > 1U) {
+            vector_uint32_t shift;
+            if constexpr (L::kTopK == 2U) {
+                asc_shiftleft_scalar(shift, k, int16_t(4), all);
+            } else {
+                vector_uint32_t one;
+                asc_duplicate_scalar(one, 1U, all);
+                asc_and(shift, k, one, all);
+                asc_shiftleft_scalar(shift, shift, int16_t(4), all);
+            }
+            asc_shiftright(route, route, reinterpret_cast<vector_int32_t&>(shift), all);
+            asc_shiftright(ordinal, ordinal, reinterpret_cast<vector_int32_t&>(shift), all);
+        }
+        vector_uint32_t low;
+        asc_duplicate_scalar(low, 0xFFFFU, all);
+        asc_and(route, route, low, all);
+        asc_and(ordinal, ordinal, low, all);
+        asc_add_scalar(local, route, expert_bias, all);
+    }
+
+    // Unsigned subtraction excludes earlier ranks as well as later ranks and invalid IDs.
+    const auto here = asc_lt_scalar(local, L::kExpertsPerRank, active);
+    vector_uint32_t index, row;
     asc_mul_scalar(index, local, L::kNumRanks, all);
     asc_add(index, index, source, all);
     asc_add_scalar(index, index, UINT32_MAX, all);
-    // The first expert/source has no prior prefix; all masked lanes use a safe index.
-    const auto first = asc_eq_scalar(index, UINT32_MAX, here);
-    asc_select(index, index, zero, here);
-    asc_select(index, zero, index, first);
-    current = asc_gather(prefix, index, here);
-    asc_select(current, zero, current, first);
-    asc_add(row, current, expert_ordinal, all);
+    const auto has_prior = asc_ne_scalar(index, UINT32_MAX, here);
+    asc_select(index, index, zero, has_prior);
+    row = asc_gather(prefix, index, has_prior);
+    asc_select(row, row, zero, has_prior);
+    asc_add(row, row, ordinal, all);
     if (unique) {
-        asc_mul_scalar(index, batch_token, 8U, all);
-        asc_scatter(rows, row, index, here);
-        asc_scatter(rows + 1U, k, index, here);
+        // Only one lane per slot belongs to this rank; write the DMA record directly.
+        asc_scatter(rows, row, slot, here);
+        index = slot;
     } else {
+        vector_uint32_t invalid;
+        asc_duplicate_scalar(invalid, UINT32_MAX, all);
         asc_select(row, row, invalid, here);
-        asc_mul_scalar(index, batch_token, 8U, all);
-        asc_add(index, index, k, all);
+        asc_add(index, slot, k, all);
         asc_scatter(rows, row, index, active);
+        asc_shiftleft_scalar(index, lanes, int16_t(3), all);
     }
-
-    asc_mul_scalar(index, reinterpret_cast<vector_uint32_t&>(lane), 8U, all);
     asc_scatter(meta, source, index, here);
     asc_scatter(meta + 1U, token, index, here);
     asc_scatter(meta + 2U, k, index, here);
@@ -1094,77 +1093,111 @@ __simd_vf__ inline void ep16_expand_batch_vf(__ubuf__ uint8_t* packets, __ubuf__
 template <class L>
 __aicore__ inline void ep16_receive_full_packets(__gm__ uint8_t* expand_x, __gm__ uint8_t* dynamic_scales,
                                                  __gm__ uint8_t* destination_index, uint32_t rank,
-                                                 layout::GmTokenBuffer<L> recv,
+                                                 __gm__ uint8_t* recv,
                                                  uint32_t num_pending, __ubuf__ typename L::ReceiverUBLayout* ub,
-                                                 WorkspaceCleanup<L>& cleanup) {
-    constexpr auto load_bytes = L::kSlotBytes;
+                                                 WorkspaceCleanup<L>& cleanup, uint32_t epoch) {
+    const uint32_t expert_bias = 0U - rank * L::kExpertsPerRank;
+    const uint32_t rank_bit = 1U << rank;
     uint32_t active_banks = 0U, next_bank = 0U;
     while (num_pending) {
         uint32_t deferred = 0U;
         for (uint32_t first = 0U; first < num_pending; first += kReceiverSlots) {
             cleanup.step();
             const uint32_t sampled = math::min(num_pending - first, kReceiverSlots);
+            auto* entries = ub->pending + first;
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID7);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
+            const uint32_t load_mask = (1U << sampled) - 1U;
             const uint32_t bank = next_bank % kReceiverBanks, base = bank * kReceiverSlots;
             const auto event = static_cast<event_t>(bank);
             if (active_banks & (1U << bank)) asc_sync_wait(PIPE_MTE3, PIPE_S, event);
             active_banks &= ~(1U << bank);
-            uint32_t entries[kReceiverSlots];
-            for (uint32_t i = 0U; i < sampled; ++i) entries[i] = ub->pending[first + i];
-            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID7);
-            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID7);
             asc_sync_notify(PIPE_V, PIPE_MTE2, EVENT_ID7);
             asc_sync_wait(PIPE_V, PIPE_MTE2, EVENT_ID7);
-            for (uint32_t i = 0U; i < sampled; ++i)
-                asc_copy_gm2ub_align(ub->staging.tokens[base + i], recv.get_token_buffer(entries[i]).template get_base_ptr<__gm__ uint8_t>(),
-                                     1U, load_bytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
-                                     load_bytes, L::kTokenUbStride);
+            // Compact candidates into consecutive UB slots. Keep contiguous
+            // GM reads and check every fragment of the resulting snapshot.
+            auto* packets = ub->staging.tokens + base;
+            uint32_t loaded = 0U;
+            for (uint32_t todo = load_mask; todo;) {
+                const uint32_t i = uint32_t(__builtin_ctz(todo));
+                const uint32_t entry = entries[i];
+                uint32_t run = 1U;
+                while (i + run < sampled && (todo & (1U << (i + run))) && entries[i + run] == entry + run)
+                    ++run;
+                todo &= ~(((1U << run) - 1U) << i);
+                asc_copy_gm2ub_align(packets[loaded], recv + uint64_t(entry) * L::kTokenGmStride,
+                                     run, L::kSlotBytes, 0U, 0U, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
+                                     L::kTokenGmStride, L::kTokenUbStride);
+                loaded += run;
+            }
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID7);
             asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID7);
-            ep16_count_unready_probes_vf(ub->probe_results[0],
-                reinterpret_cast<__ubuf__ uint32_t*>(ub->staging.tokens[base]), sampled,
-                L::kTokenProbeCount, L::kTokenUbStride / 4U, L::kProbeWordShift);
+            ep16_count_unready_epoch_vf<L>(ub->probe_results[0],
+                reinterpret_cast<__ubuf__ uint32_t*>(packets), loaded,
+                L::kTokenUbStride / 4U, epoch);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             uint32_t count = 0U, duplicate = 0U;
-            for (uint32_t i = 0U; i < sampled; ++i) {
-                if (ub->probe_results[i][0]) {
+            // Defer in original order. The write cursor never runs ahead of
+            // the entry being consumed, even when the pending prefix aliases.
+            for (uint32_t i = 0U, slot = 0U; i < sampled; ++i) {
+                if (!(load_mask & (1U << i))) {
                     ub->pending[deferred++] = entries[i];
                     continue;
                 }
-                ub->ready[count++][1U] = i;
-                const layout::TokenLayout<> token(L::kHiddenElems, L::kInputMode,
-                    math::advance_ptr<uint8_t>(ub->staging.tokens[base + i], 0U));
-                duplicate |= token.template get_global_id_ptr<__ubuf__ uint32_t>()[1U];
+                if (ub->probe_results[slot][0]) {
+                    ub->pending[deferred++] = entries[i];
+                } else {
+                    ub->ready[count++][0] = slot;
+                    if constexpr (L::kTopK > 1U)
+                        duplicate |= reinterpret_cast<__ubuf__ uint32_t*>(
+                            packets[slot] + L::Wire::kGlobalIdPhysical)[1U];
+                }
+                ++slot;
             }
             if (!count) continue;
             ++next_bank;
-            const bool unique = (duplicate & (1U << rank)) == 0U;
+            const bool unique = (duplicate & rank_bit) == 0U;
             asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID0);
             asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID0);
-            ep16_expand_batch_vf<L>(ub->staging.tokens[base], ub->prefix, ub->ready[0],
-                ub->row_keys[base], ub->row_meta[base][0], count, rank, unique);
+            ep16_restore_epoch_vf<L>(reinterpret_cast<__ubuf__ uint32_t*>(packets), loaded,
+                                     L::kTokenUbStride / 4U);
+            auto* rows = ub->row_keys + base;
+            auto* output_meta = ub->output_meta + base;
+            auto* row_meta = ub->row_meta + base;
+            ep16_expand_batch_vf<L>(packets[0], ub->prefix, ub->ready[0],
+                rows[0], unique ? output_meta[0] : row_meta[0][0], count, expert_bias, unique);
             asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
             asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
             asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            for (uint32_t slot = 0U; slot < count; ++slot) {
-                const layout::TokenLayout<> token(
-                    L::kHiddenElems, L::kInputMode,
-                    math::advance_ptr<uint8_t>(ub->staging.tokens[base + ub->ready[slot][1U]], 0U));
-                for (uint32_t i = 0U; i < (unique ? 1U : L::kTopK); ++i) {
-                    const uint32_t k = unique ? ub->row_keys[base + slot][1] : i;
-                    const uint32_t row = ub->row_keys[base + slot][unique ? 0U : k];
-                    if (row == UINT32_MAX) continue;
-                    const uint32_t h = L::kHiddenBytes, s = L::kScaleBytes;
-                    asc_copy_ub2gm_align(expand_x + uint64_t(row) * h, token.template get_hidden_ptr<__ubuf__ uint8_t>(), 1U, h,
-                        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, h, math::align(h, 32U));
-                    if constexpr (L::kScaleBytes)
-                        asc_copy_ub2gm_align(dynamic_scales + uint64_t(row) * s, token.template get_sf_ptr<__ubuf__ uint8_t>(), 1U, s,
-                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, s, math::align(s, 32U));
-                    asc_copy_ub2gm_align(destination_index + uint64_t(row) * 12U,
-                        reinterpret_cast<__ubuf__ uint8_t*>(ub->row_meta[base + slot][k]),
-                        1U, 12U, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 12U, 32U);
+            const uint32_t routes_per_packet = unique ? 1U : L::kTopK;
+            for (uint32_t slot = 0U; slot < count;) {
+                const uint32_t packet_slot = ub->ready[slot][0];
+                auto* packet = packets[packet_slot];
+                auto* meta = unique ? output_meta + slot : row_meta[slot];
+                uint32_t run = 1U;
+                if (unique) {
+                    const uint32_t row = rows[slot][0];
+                    while (slot + run < count &&
+                           ub->ready[slot + run][0] == packet_slot + run &&
+                           rows[slot + run][0] == row + run)
+                        ++run;
                 }
+                for (uint32_t k = 0U; k < routes_per_packet; ++k) {
+                    const uint32_t row = rows[slot][k];
+                    if (row == UINT32_MAX) continue;
+                    constexpr uint32_t h = L::kHiddenBytes, s = L::kScaleBytes;
+                    asc_copy_ub2gm_align(expand_x + uint64_t(row) * h, packet, run, h,
+                        asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, h, L::kTokenUbStride);
+                    if constexpr (s)
+                        asc_copy_ub2gm_align(dynamic_scales + uint64_t(row) * s, packet + L::kScalesOffset, run, s,
+                            asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, s, L::kTokenUbStride);
+                    asc_copy_ub2gm_align(destination_index + uint64_t(row) * 12U,
+                        reinterpret_cast<__ubuf__ uint8_t*>(meta[k]),
+                        run, 12U, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 12U, 32U);
+                }
+                slot += run;
             }
             asc_sync_notify(PIPE_MTE3, PIPE_S, event);
             active_banks |= 1U << bank;
@@ -1181,7 +1214,8 @@ __aicore__ inline void ep16_receive_packets(__gm__ uint8_t* expand_x, __gm__ uin
                                             __gm__ uint8_t* num_tokens_per_rank_out,
                                             __gm__ uint8_t* destination_index, uint64_t local, uint32_t rank,
                                             uint32_t core, const layout::EPWorkspaceLayout<L>& mem,
-                                            __ubuf__ typename L::ReceiverUBLayout* ub, WorkspaceCleanup<L>& cleanup) {
+                                            __ubuf__ typename L::ReceiverUBLayout* ub, WorkspaceCleanup<L>& cleanup,
+                                            uint32_t epoch) {
     auto* frames = mem.get_count_recv_ptr(reinterpret_cast<__gm__ uint8_t*>(local));
     auto* scratch = &ub->control.count;
     while (!ep16_try_count_flags<L, true>(frames, L::kNumRanks, scratch)) cleanup.step();
@@ -1254,16 +1288,17 @@ __aicore__ inline void ep16_receive_packets(__gm__ uint8_t* expand_x, __gm__ uin
     // All row bases must retire before payload loads replace received_counts.
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
-    const auto recv = mem.get_recv_buffer(reinterpret_cast<__gm__ uint8_t*>(local));
-    ep16_receive_full_packets<L>(expand_x, dynamic_scales, destination_index, rank, recv, num_pending, ub, cleanup);
+    auto* recv = math::advance_ptr<__gm__ uint8_t>(reinterpret_cast<__gm__ uint8_t*>(local), mem.recv);
+    ep16_receive_full_packets<L>(expand_x, dynamic_scales, destination_index, rank, recv, num_pending, ub, cleanup,
+                                 epoch);
 }
 
 template <uint32_t kNumRanks, uint32_t kNumMaxTokensPerRank, uint32_t kNumHiddenBytes, uint32_t kNumTopk,
           uint32_t kNumExperts, uint32_t kNumVecCores, uint32_t kNumUbBytes, bool kPrequantized, bool kSmoothInt8>
-__aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expert_scales,
+__aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expert_ids,
                                          __gm__ uint8_t* expand_x_out, __gm__ uint8_t* dynamic_scales_out,
                                          __gm__ uint8_t* expert_token_nums_out, __gm__ uint8_t* send_counts_out,
-                                         __gm__ uint8_t* destination_index_out, __gm__ uint8_t* pair8_plan_out,
+                                         __gm__ uint8_t* destination_index_out,
                                          __gm__ uint8_t* num_tokens_per_rank_out,
                                          __gm__ uint8_t* input_scales,
                                          __gm__ uint8_t* peer_ptrs, uint32_t rank, uint32_t num_tokens,
@@ -1286,40 +1321,37 @@ __aicore__ inline void run_ep16_dispatch(__gm__ uint8_t* x, __gm__ uint8_t* expe
     auto* ub = reinterpret_cast<__ubuf__ typename L::DispatchUBLayout*>(0U);
     auto* phase_address = reinterpret_cast<__gm__ uint32_t*>(
         local + kEp16PhaseOffset + uint64_t(core_idx) * kEp16PhaseStride);
-    const uint32_t bank = *phase_address;
+    const uint32_t phase = *phase_address;
+    const uint32_t bank = phase % kEp16DispatchBanks;
+    const uint32_t epoch = Ep16EpochWord(phase);
     const auto& mem = L::kBanks[bank];
     const auto& retired = L::kBanks[Ep16PreviousBank(bank)];
-    *phase_address = Ep16NextBank(bank);
+    *phase_address = phase + 1U;
     __asc_aicore::asc_dcci_single(phase_address);
     WorkspaceCleanup<L> cleanup(reinterpret_cast<__gm__ uint8_t*>(local), retired, rank, core_idx, ub);
     if (is_sender(core_idx)) {
         ep16_send_packets<L>(x, expert_ids, input_scales, peer_bases, rank, core_idx, mem, num_tokens,
-                             &ub->workspace.sender, cleanup);
-        auto* receiver = &ub->workspace.receiver;
-        const uint32_t peer_bs = Ep16NumTokensForSource<L>(local, rank ^ 8U, receiver, mem, cleanup);
-        Ep16CollectContiguousPairPlans<L>(pair8_plan_out, local, core_idx, peer_bs, receiver, mem, cleanup);
+                             &ub->workspace.sender, cleanup, epoch);
     } else {
-        if (core_idx < kCountProducerEnd) {
-            ep16_publish_counts<L>(expert_ids, expert_scales, pair8_plan_out,
-                                   peer_bases, rank, core_idx, mem, num_tokens,
-                                   &ub->workspace.receiver, cleanup);
-        } else if (core_idx < kCountRelayEnd) {
-            ep16_forward_counts<L>(peer_bases, local, rank, core_idx, mem, &ub->workspace.receiver, cleanup);
+        if (core_idx >= kCountProducerBegin && core_idx < kCountProducerEnd) {
+            ep16_publish_counts<L>(expert_ids, peer_bases, rank, core_idx, mem, num_tokens,
+                                   ub, cleanup);
+        } else if (core_idx >= kCountRelayBegin && core_idx < kCountRelayEnd) {
+            ep16_forward_counts<L>(peer_bases, local, rank, core_idx, mem, ub, cleanup);
         }
         if (core_idx < kReceiverBegin) {
-            ep16_relay_packets<L>(peer_bases, rank, core_idx, mem, &ub->workspace.sender, cleanup);
+            ep16_relay_packets<L>(peer_bases, rank, core_idx, mem, &ub->workspace.sender, cleanup, epoch);
         } else {
             ep16_receive_packets<L>(expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
                                     num_tokens_per_rank_out,
                                     destination_index_out, local, rank, core_idx,
-                                    mem, &ub->workspace.receiver, cleanup);
+                                    mem, &ub->workspace.receiver, cleanup, epoch);
         }
     }
     // No cleanup barrier precedes count publication. Each core completes its
     // own retired-bank writes before the next kernel on the Session stream.
     cleanup.finish();
-    // Complete retired-bank DMA and the Scalar phase publication before the next invocation.
-    // The next invocation runs on the same stream after every core exits.
+    // 退出前完成 Count、退役 bank DMA 和 phase 发布；下一次同流调用才可重写 count_frame。
     asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID7);
     asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID7);
     asc_sync_data_barrier(mem_dsb_t::DSB_DDR);

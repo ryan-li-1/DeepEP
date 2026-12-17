@@ -39,7 +39,7 @@ def test_no_group_does_not_read_inputs():
 @pytest.mark.parametrize("smooth", [False, True])
 @pytest.mark.parametrize("capturing", [False, True])
 @pytest.mark.parametrize("b", [0, 7, 32])
-def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b):
+def test_ep16_dispatch_without_pair8_for_every_shape(monkeypatch, h, e, k, smooth, capturing, b):
     device = SimpleNamespace(type="npu", index=0)
     caller = SimpleNamespace(device=0, npu_stream=1)
     comm = SimpleNamespace(device=0, npu_stream=2)
@@ -87,7 +87,7 @@ def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smoot
         assert len(args) == 9
         launches.append(tensors)
 
-    native = SimpleNamespace(dispatch_low_latency=launch, low_latency_pair8_tag=0x50325831)
+    native = SimpleNamespace(dispatch_low_latency=launch)
     monkeypatch.setattr(elastic, "require_native", lambda _: native)
     runtime = SimpleNamespace(
         rank=0, world_size=16, closed=True, ll_backend="rdma", native=object(), stream=comm,
@@ -102,22 +102,20 @@ def test_ep16_dispatch_retains_pair8_for_every_shape(monkeypatch, h, e, k, smoot
     scales = None if smooth else Tensor((b, (h + 127) // 128), "torch.float32")
     table = Tensor((1, h), "torch.float32") if smooth else None
     output_rows = 16 * capacity * min(k, e // 16)
-    # A shape capability dict cannot select a different EP16 metadata protocol.
+    # EP16 只保留行标识和独立的各 rank token 数。
     result = buffer._dispatch_low_latency(
         hidden if smooth else (hidden, scales), Tensor((b, k), "torch.int64"),
         Tensor((b, k), "torch.float32"), e, capacity, True, False,
         {"capacity_rows": output_rows, "pair8": False}, table,
     )
     handle, tensors = result[3], launches[0]
-    assert tensors["pair8_plan"].shape == (2, capacity, 16)
-    assert tensors["pair8_plan"].dtype == "torch.int32"
-    assert handle.pair8_plan is tensors["pair8_plan"]
-    assert handle.pair8_plan.shape == (2, capacity, 16)
+    assert "pair8_plan" not in tensors
+    assert not hasattr(handle, "pair8_plan")
+    assert not hasattr(handle, "_put_route_tag")
     assert handle.num_tokens_per_rank is tensors["num_tokens_per_rank"]
     assert handle.num_tokens_per_rank.shape == (16,)
     assert handle.num_tokens_per_rank.dtype == "torch.int32"
     assert handle.num_tokens == b
-    assert handle._put_route_tag == 0x50325831
     assert handle.destination_index is tensors["destination_index"]
     assert not {"token_type", "relay_read_index", "source_mask", "source_weights"}.intersection(tensors)
     assert all(getattr(handle, name) is None for name in

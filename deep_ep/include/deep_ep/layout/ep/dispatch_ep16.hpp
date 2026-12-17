@@ -7,8 +7,6 @@ namespace deep_ep {
 
 constexpr uint32_t kEp16MaxTokens = 512U;
 constexpr uint64_t kPair8ShapeStripe = 96ULL << 20U;
-constexpr uint32_t kPlanTokens = 7U, kPlanRecordBytes = 64U;
-constexpr uint64_t kPlanAreaBytes = ((kEp16MaxTokens + kPlanTokens - 1U) / kPlanTokens) * 512U;
 constexpr uint32_t kPair8HandleTag = 0x50325831U;
 
 // EP16 owns disjoint Dispatch, MEM Combine, URMA and final flag regions.
@@ -27,19 +25,25 @@ constexpr uint64_t kEp16MaxPeerBiasBytes = (kNumMaxRanksPerGroup - 1ULL) * 1024U
 static_assert(kEp16CombineMemBase + 2U * kEp16CombineMemBankBytes == kEp16CombineUrmaBase);
 static_assert(kEp16CombineUrmaBase + kEp16CombineUrmaBytes + kEp16FlagTailBytes == kEpServerDedupPeerBytes);
 
-constexpr uint32_t kLocalBatchTokens = 8U, kReceiverSlots = 8U, kReceiverBanks = 2U;
+// sender 逐 token 发送，16 个槽分成四组，仅在复用槽位时按组等待 DMA 完成。
+constexpr uint32_t kLocalBatchTokens = 16U, kReceiverSlots = 8U, kReceiverBanks = 2U;
+constexpr uint32_t kSenderGroupSlots = 4U, kRelayTileRows = 8U;
+static_assert(kLocalBatchTokens == 4U * kSenderGroupSlots, "sender slots cover four completion groups");
 constexpr uint32_t kEp16TokenSentinel = 0x7F807FFFU;  // BF16/FP8 NaN and symmetric INT8's reserved -128.
 constexpr uint32_t kEp16CountTokenShift = 16U, kEp16CountValueMask = 0xFFFFU;
 static_assert(kEp16MaxTokens * 8U <= kEp16CountValueMask);
 static_assert((kEp16TokenSentinel >> kEp16CountTokenShift) > kEp16MaxTokens);
 constexpr uint32_t kSenderCount = 12U, kRelayCount = 12U, kReceiverCount = 32U;
 constexpr uint32_t kReceiverBegin = kSenderCount + kRelayCount;
-constexpr uint32_t kCountProducerEnd = kSenderCount + 16U, kCountRelayEnd = kCountProducerEnd + 6U;
-static_assert(kCountProducerEnd - kSenderCount == 16U);
-constexpr uint32_t kRelayPairedRankBit = 2U;
+constexpr uint32_t kCountProducerBegin = 40U, kCountProducerEnd = kCountProducerBegin + 16U;
+constexpr uint32_t kCountRelayBegin = 28U, kCountRelayEnd = kCountRelayBegin + 8U;
+static_assert(kCountProducerBegin >= kReceiverBegin &&
+              kCountProducerEnd == kSenderCount + kRelayCount + kReceiverCount);
+static_assert(kCountRelayBegin >= kReceiverBegin && kCountRelayEnd <= kCountProducerBegin);
+constexpr uint32_t kRelayPairedRankBit = 8U;
 
 // Each core owns a separate 512 B GM slot for its Scalar bank state.
-// This selects addresses only; count/plan/token readiness never compares it.
+// This selects addresses only; count/token readiness never compares it.
 constexpr uint32_t kEp16PhaseOffset = 32U, kEp16PhaseStride = 512U;
 static_assert(kEp16PhaseOffset + sizeof(uint32_t) <= kEp16PhaseStride);
 static_assert(kEp16PhaseOffset + uint64_t(kSenderCount + kRelayCount + kReceiverCount) * kEp16PhaseStride <=
@@ -51,6 +55,10 @@ __aicore__ inline constexpr uint32_t Ep16NextBank(uint32_t bank) {
 
 __aicore__ inline constexpr uint32_t Ep16PreviousBank(uint32_t bank) {
     return bank == 0U ? kEp16DispatchBanks - 1U : bank - 1U;
+}
+
+__aicore__ inline constexpr uint32_t Ep16EpochWord(uint32_t invocation) {
+    return (invocation + 1U) * 0x9E3779B9U;
 }
 
 __aicore__ inline constexpr bool is_sender(uint32_t core) {
@@ -149,25 +157,17 @@ private:
 };
 
 constexpr uint64_t kEp16MaxSlotBytes = TokenLayout<>(8192U, InputMode::Fp8).get_gm_stride();
-constexpr uint64_t kPair8PlanInbox = kEpServerDedupControlBytes +
-    (kNumMaxRanksPerGroup + 1ULL) * kEp16MaxTokens * kEp16MaxSlotBytes + 22ULL * 512U;
-static_assert(kPair8PlanInbox + kPlanAreaBytes + kEp16MaxPeerBiasBytes <= kEp16DispatchBankBytes);
-
-__aicore__ inline constexpr uint64_t Ep16PlanInbox(uint32_t bank, uint32_t block) {
-    return uint64_t(bank) * kEp16DispatchBankBytes + kPair8PlanInbox + uint64_t(block) * 512U;
-}
-
 struct DispatchGMLayout {
     uint64_t recv, mirror, count_recv, count_relay, end;
 
-    // Fixed maximum reservations keep data, count and plan addresses stable
+    // Fixed maximum reservations keep data and count addresses stable
     // when H/M/K change on the same Session.
     __aicore__ inline constexpr DispatchGMLayout(uint32_t bank, uint32_t ranks = 16U)
         : recv(uint64_t(bank) * kEp16DispatchBankBytes + kEpServerDedupControlBytes),
           mirror(recv + uint64_t(ranks) * kEp16MaxTokens * kEp16MaxSlotBytes),
           count_recv(mirror + uint64_t(kEp16MaxTokens) * kEp16MaxSlotBytes),
           count_relay(count_recv + uint64_t(ranks) * 512U),
-          end(count_relay + 6U * 512U + kPlanAreaBytes) {}
+          end(count_relay + 8U * 512U) {}
 
     __aicore__ inline constexpr bool Fits(uint32_t bank) const {
         return bank < kEp16DispatchBanks &&
@@ -229,16 +229,15 @@ __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t ca
     const uint64_t poll = 256U;
     const uint64_t reset = token.probe_count * 32U;
     const uint64_t sender_state =
-        routes + math::align<uint64_t>(uint64_t(experts) * 4U, 256U) + poll;
+        math::align<uint64_t>(routes + math::align<uint64_t>(uint64_t(experts) * 4U, 256U) + poll +
+                              (kLocalBatchTokens / 2U) * 32U, 256U);
     const uint64_t quantization =
         mode == InputMode::SharedSmoothInt8
             ? 2U * math::align<uint64_t>(uint64_t(hidden) * 4U, 256U) +
                   2U * math::align<uint64_t>(uint64_t(hidden) * 2U, 256U) + 256U
             : 0U;
     const uint64_t sender = sender_state + quantization + kLocalBatchTokens * token.get_num_bytes();
-    const uint64_t plan_frames = math::ceil_div(math::ceil_div(capacity, kPlanTokens), NumRanks);
-    const uint64_t count_publish = math::align<uint64_t>(routes + 512U + plan_frames * 512U, 256U);
-    const uint64_t staging = math::max(math::max(count_publish, uint64_t(NumRanks) * 512U),
+    const uint64_t staging = math::max(math::max(routes, uint64_t(NumRanks) * 512U),
                                       uint64_t(kReceiverBanks * kReceiverSlots) * token.get_num_bytes());
     const uint64_t receiver =
         math::align<uint64_t>(staging + math::align<uint64_t>(uint64_t(experts) * 4U, 256U) +
@@ -248,9 +247,11 @@ __aicore__ inline constexpr uint64_t WorkspaceBytes(uint32_t hidden, uint32_t ca
                   math::align<uint64_t>(
                       uint64_t((capacity * NumRanks + kReceiverCount - 1U) / kReceiverCount) * 4U, 256U) +
                   kReceiverBanks * kReceiverSlots * topk * 32U +
-                  kReceiverBanks * kReceiverSlots * 32U,
+                  kReceiverBanks * kReceiverSlots * 32U +
+                  kReceiverSlots * 32U + kReceiverBanks * kReceiverSlots * 32U,
               256U);
-    return math::max(math::max(sender, receiver), uint64_t(8192U)) + math::align<uint64_t>(64U + reset, 256U);
+    return math::max(math::max(sender, receiver), uint64_t(8192U)) + sizeof(CountFrame) +
+           math::align<uint64_t>(64U + reset, 256U);
 }
 
 template <class L, uint32_t Stride>
@@ -294,9 +295,6 @@ struct EPWorkspaceLayout : DispatchGMLayout {
     __aicore__ inline __gm__ CountFrame* get_count_relay_ptr(__gm__ uint8_t* peer, uint32_t index) const {
         return math::advance_ptr<__gm__ CountFrame>(peer, count_relay + static_cast<uint64_t>(index) * 512U);
     }
-    __aicore__ inline __gm__ uint8_t* get_plan_ptr(__gm__ uint8_t* peer, uint32_t block) const {
-        return math::advance_ptr<__gm__ uint8_t>(peer, count_relay + 6ULL * 512U + uint64_t(block) * 512U);
-    }
 };
 
 template <uint32_t HiddenElems, uint32_t Capacity, uint32_t Experts, uint32_t Topk, InputMode Mode,
@@ -318,7 +316,6 @@ struct DispatchLayout {
     static constexpr uint32_t kNumExperts = Experts;
     static constexpr uint32_t kExpertsPerRank = Experts / NumRanks;
     static constexpr uint32_t kTopK = Topk;
-    static constexpr bool kPair8 = true;
     static constexpr InputMode kInputMode = Mode;
     static constexpr TokenLayout<> kTokenLayout{HiddenElems, Mode};
     static constexpr uint32_t kHiddenBytes = uint32_t(kTokenLayout.num_hidden_bytes);
@@ -345,6 +342,7 @@ struct DispatchLayout {
     __aicore__ inline static constexpr uint32_t get_token_probe_offset(uint32_t probe) {
         return kTokenLayout.get_probe_offset(probe);
     }
+    static constexpr uint32_t kTailProbeOffset = get_token_probe_offset(kTokenProbeCount - 1U);
     struct Wire {
         static constexpr uint16_t kInvalidExpertId = 0xFFFFU;
         static constexpr uint16_t kInvalidExpertOrdinal = 0xFFFFU;
@@ -359,20 +357,53 @@ struct DispatchLayout {
             uint32_t reserved[7];
         };
 
+        // Two groups of eight: ranks 0-7 and 8-15. Intra-group peers are written
+        // directly; every inter-group peer is sent to the same-index card in the
+        // other group (rank ^ 8), which relays to its group.
         __aicore__ inline static constexpr bool is_two_hop(uint32_t source, uint32_t target) {
-            return ((source ^ target) & 2U) != 0U && source / 4U != target / 4U;
+            return ((source ^ target) & 8U) != 0U;
         }
 
         __aicore__ inline static constexpr uint32_t get_two_hop_target_rank(uint32_t source, uint32_t index) {
-            const uint32_t group = source / 4U, g = index / 2U;
-            return ((g + uint32_t(g >= group)) << 2U) | ((source ^ 2U) & 2U) | (index & 1U);
+            return ((source ^ 8U) & 8U) | (index & 7U);
         }
 
         __aicore__ inline static constexpr uint32_t get_relay_index(uint32_t source, uint32_t target) {
-            const uint32_t source_group = source / 4U, target_group = target / 4U;
-            return (target_group - static_cast<uint32_t>(target_group > source_group)) * 2U + (target & 1U);
+            static_cast<void>(source);
+            return target & 7U;
         }
     };
+
+    // Epoch-based packet reuse: the last word of every 512 B segment carries the
+    // invocation epoch, so stale banks never need a token-by-token reset. The
+    // overwritten payload words are saved in unused metadata/tail bytes.
+    static constexpr uint32_t kEpochStampOffset = kTokenWireBytes - 4U;
+    static constexpr uint32_t kEpochSkipOffset = kTokenWireBytes - 8U;
+    static constexpr uint32_t kMirrorTailOffset = kTokenWireBytes - 32U;
+    static constexpr uint32_t kEpochSavedCount = kTokenProbeCount - 1U;
+    static constexpr uint32_t kEpochSfPadBase = kHiddenBytes + kScaleBytes;
+    static constexpr uint32_t kEpochReservedBase = Wire::kGlobalIdPhysical + 12U;
+    static constexpr uint32_t kEpochTailPadBase = kTokenValidBytes;
+    static constexpr uint32_t kEpochSfPadWords =
+        (static_cast<uint32_t>(kTokenLayout.aligned_sf_bytes) - kScaleBytes) / 4U;
+    static constexpr uint32_t kEpochReservedWords = (kTokenValidBytes - kEpochReservedBase) / 4U;
+    static constexpr uint32_t kEpochTailPadWords =
+        kTokenWireBytes >= kTokenValidBytes + 8U ? (kTokenWireBytes - 8U - kTokenValidBytes) / 4U : 0U;
+    static_assert(kTokenWireBytes >= 32U && kTokenWireBytes >= kTokenValidBytes + 8U,
+                  "epoch stamps require tail padding");
+    static_assert(kTokenValidBytes - kEpochReservedBase == 20U, "routing reserved bytes");
+    static_assert(kEpochSfPadWords + kEpochReservedWords + kEpochTailPadWords >= kEpochSavedCount,
+                  "epoch saved words fit unused metadata bytes");
+    __aicore__ inline static constexpr uint32_t get_epoch_stamp_offset(uint32_t segment) {
+        return (segment + 1U == kTokenProbeCount ? kTokenWireBytes : (segment + 1U) * 512U) - 4U;
+    }
+    __aicore__ inline static constexpr uint32_t get_epoch_saved_offset(uint32_t word) {
+        return word < kEpochSfPadWords
+            ? kEpochSfPadBase + word * 4U
+            : (word < kEpochSfPadWords + kEpochReservedWords
+                ? kEpochReservedBase + (word - kEpochSfPadWords) * 4U
+                : kEpochTailPadBase + (word - kEpochSfPadWords - kEpochReservedWords) * 4U);
+    }
 
     static_assert(sizeof(CountFrame::counts) / sizeof(uint32_t) >= kExpertsPerRank);
     static_assert(sizeof(CountFrame::card_bitmap) * 8U >= Capacity);
@@ -382,8 +413,8 @@ struct DispatchLayout {
     static_assert(kTokenWireBytes % 32U == 0U, "token DMA alignment");
     static_assert(kTokenUbStride >= kTokenWireBytes && kTokenUbStride % 32U == 0U, "UB token DMA alignment");
     static_assert(kSampledMetadataBytes >= 32U && kSampledMetadataBytes <= 512U, "one possibly short metadata block");
-    static_assert(static_cast<uint64_t>(get_token_probe_offset(kTokenProbeCount - 1U)) + 32U <= kTokenWireBytes,
-                  "the last probe stays inside its token slot");
+    static_assert(kTailProbeOffset + 32U <= kTokenValidBytes,
+                  "the last probe stays within initialized packet data");
     static_assert(kTokenProbeCount <= 64U, "sentinel probes fit one vector");
     static_assert(kTokenLayout.get_sample_probe_offset(kTokenProbeCount - 1U) + 32U <= kTokenSampleBytes);
     static_assert(kTokenPayloadReadBytes >= kHiddenBytes &&
@@ -393,8 +424,6 @@ struct DispatchLayout {
     static constexpr uint32_t kRouteWords = uint32_t(math::align<uint64_t>(uint64_t(Capacity) * Topk * 4U, 256U) / 4U);
     static constexpr uint32_t kSampleStride = uint32_t(math::align<uint64_t>(kTokenSampleBytes, 256U));
     static constexpr uint32_t kMaxTasks = (Capacity * NumRanks + kReceiverCount - 1U) / kReceiverCount;
-    static constexpr uint32_t kPlanPublishFrames =
-        math::ceil_div(math::ceil_div(Capacity, kPlanTokens), NumRanks);
     using CountPollUB = CountPollUBLayout<NumRanks>;
 
     struct alignas(256) SenderUBLayout {
@@ -403,17 +432,15 @@ struct DispatchLayout {
         struct alignas(256) {
             uint32_t result[64];
         } poll;
+        uint32_t packet_tails[kLocalBatchTokens / 2U][8];
     };
     using SenderUB = UBLayoutWithBuffer<SenderUBLayout, HiddenElems, kTokenUbStride, Mode>;
 
     struct alignas(256) ReceiverUBLayout {
-        // Count production/forwarding finishes before prefix construction;
-        // the count snapshot is retired before any payload slot is loaded.
+        // 路由计算完成后可复用 staging；接收 Count 快照在加载 payload 前退役。
         union {
             struct alignas(256) {
                 uint32_t routes[kRouteWords];
-                CountFrame frame;
-                uint8_t plans[kPlanPublishFrames][512];
             } counts;
             CountFrame received_counts[NumRanks];
             uint8_t tokens[kReceiverBanks * kReceiverSlots][kTokenUbStride];
@@ -430,6 +457,8 @@ struct DispatchLayout {
         uint32_t ready[kReceiverSlots][8];
         uint32_t row_meta[kReceiverBanks * kReceiverSlots][Topk][8];
         uint32_t row_keys[kReceiverBanks * kReceiverSlots][8];
+        uint32_t packet_tails[kReceiverSlots][8];
+        uint32_t output_meta[kReceiverBanks * kReceiverSlots][8];
     };
     struct alignas(256) DispatchUBLayout {
         union {
@@ -437,13 +466,20 @@ struct DispatchLayout {
             ReceiverUBLayout receiver;
             uint32_t init_pattern[2048];
         } workspace;
+        // 每核只生产或转发一次 Count，源帧保留到 kernel 结束，不与 workspace 复用。
+        CountFrame count_frame;
         alignas(256) uint32_t bitmap[16];
         uint32_t reset_pattern[kTokenProbeCount][8];
     };
     static_assert(sizeof(DispatchUBLayout) == WorkspaceBytes<NumRanks>(HiddenElems, Capacity, Experts, Topk, Mode),
                   "host admission and actual UB storage agree");
+    static_assert(offsetof(DispatchUBLayout, count_frame) >= sizeof(SenderUB) &&
+                  offsetof(DispatchUBLayout, count_frame) >= sizeof(ReceiverUBLayout),
+                  "Count DMA source stays outside sender/receiver workspace");
     static_assert(kTokenUbStride == kTokenWireBytes, "UB buffer views use the compact wire stride");
     static_assert(kSampledMetadataOffset + kSampledMetadataBytes <= kSampleStride);
+    static_assert(offsetof(SenderUBLayout, packet_tails) % 32U == 0U &&
+                  offsetof(ReceiverUBLayout, packet_tails) % 32U == 0U, "tail probe DMA alignment");
     static_assert(offsetof(ReceiverUBLayout, prefix) >= kReceiverBanks * kReceiverSlots * kTokenUbStride,
                   "payload loads do not overwrite row bases");
 

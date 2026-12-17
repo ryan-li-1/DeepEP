@@ -4,7 +4,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <format>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -102,6 +106,39 @@ static void launch_dispatch(void* x, void* expert_ids, void* expert_scales, void
     EP_HOST_ASSERT(num_ranks > 0 && num_ranks_per_group > 0 && num_ub_bytes > 0);
     EP_HOST_ASSERT((x != nullptr || num_tokens == 0) && peer_ptrs != nullptr);
 
+    if (const char* directory = std::getenv("DEEPEP_EP16_STATIC_KERNEL_DIR"); directory && *directory) {
+        EP_HOST_ASSERT(rank_idx >= 0 && rank_idx < 16 && num_tokens == 512);
+        EP_HOST_ASSERT(num_ranks == 16 && num_max_tokens_per_rank == 512 && num_hidden_bytes == 8192);
+        EP_HOST_ASSERT(num_topk == 8 && num_experts == 640 && num_vec_cores == 56 && num_ub_bytes == 221184);
+        EP_HOST_ASSERT(num_ranks_per_group == 4 && !prequantized && smooth_int8 && dedup && rdma);
+        aclrtContext context{};
+        EP_HOST_ASSERT(aclrtGetCurrentContext(&context) == ACL_SUCCESS);
+        const auto binary_dir = std::filesystem::path(directory) / std::format("rank_{}", rank_idx);
+        struct StaticKernelCache {
+            aclrtContext context{};
+            std::filesystem::path directory;
+            std::shared_ptr<deep_jit::ascend::Kernel> kernel;
+        };
+        static thread_local StaticKernelCache cache;
+        const deep_jit::Env env("EP");
+        if (!cache.kernel || cache.context != context || cache.directory != binary_dir) {
+            cache.kernel = deep_jit::ascend::Kernel::load(binary_dir, env);
+            cache.context = context;
+            cache.directory = binary_dir;
+            std::fputs(std::format("[EP16-STATIC] rank={} bs=512 args=10 binary={}\n",
+                                  rank_idx, (binary_dir / "kernel.o").string()).c_str(), stdout);
+            std::fflush(stdout);
+        }
+        auto launch_options = deep_jit::ascend::LaunchOptions::default_options(env);
+        launch_options.stream = static_cast<aclrtStream>(stream);
+        launch_options.num_blocks = 56;
+        launch_options.num_ubuf_bytes = 221184;
+        cache.kernel->launch(launch_options, x, expert_ids, expand_x_out, dynamic_scales_out,
+                             expert_token_nums_out, send_counts_out, destination_index_out,
+                             source_mask_out, input_scales, peer_ptrs);
+        return;
+    }
+
     // Shape specialization selects FP8 or shared INT8 on the same Group4 path.
     const std::string shape =
         std::format("{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}", num_ranks, num_max_tokens_per_rank,
@@ -152,9 +189,6 @@ static void __instantiate_kernel() {{
         // 仅设备特化解析单文件 EP16 实现；hidden/capacity 由模板实参传入。
         options.extra_bisheng_flags.emplace_back("-DDEEPEP_EP16_DISPATCH=1");
     }
-    // Every EP16 Dispatch uses the Pair8 handle ABI, independently of H/K.
-    if (rdma && num_ranks == 16)
-        source += std::format("\nstatic_assert(deep_ep::kPair8HandleTag == {}U);\n", kPair8HandleTag);
     const auto kernel = jit->compile("dispatch", source, options);
 
     // Launch. One explicit parameter per kernel argument.

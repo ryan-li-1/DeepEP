@@ -670,6 +670,7 @@ struct DispatchContext {
 // 仅 EP16 特化编译专用的协议实现和设备依赖。
 #ifdef DEEPEP_EP16_DISPATCH
 }  // namespace deep_ep
+
 #include <deep_ep/impls/ep/dispatch_ep16.hpp>
 namespace deep_ep {
 #endif
@@ -2337,8 +2338,8 @@ __aicore__ inline void dispatch_body(__gm__ uint8_t* x, __gm__ uint8_t* expert_i
 #ifdef DEEPEP_EP16_DISPATCH
     run_ep16_dispatch<kNumRanks, kNumMaxTokensPerRank, kNumHiddenBytes, kNumTopk, kNumExperts, kNumVecCores,
                       kNumUbBytes, kPrequantized, kSmoothInt8>(
-        x, expert_ids, expert_scales, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
-        destination_index_out, relay_read_index_out, source_mask_out, input_scales,
+        x, expert_ids, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
+        destination_index_out, source_mask_out, input_scales,
         peer_ptrs, static_cast<uint32_t>(rank_idx), static_cast<uint32_t>(num_tokens), core.index);
 #else
     TransportView view{};
@@ -2476,3 +2477,24 @@ __aicore__ inline void dispatch_impl_sk(const DispatchArgs* args, sk::SkSystemAr
 }
 
 }  // namespace deep_ep
+
+#ifdef DEEPEP_EP16_STATIC_RANK
+#ifndef DEEPEP_EP16_DISPATCH
+#error "The static EP16 entry requires DEEPEP_EP16_DISPATCH"
+#endif
+static_assert(DEEPEP_EP16_STATIC_RANK >= 0 && DEEPEP_EP16_STATIC_RANK < 16, "Static EP16 rank");
+static_assert(DEEPEP_EP16_STATIC_BS == 512, "Static EP16 batch size");
+
+// Offline rank-specific entry: only GM addresses cross the launch ABI.
+extern "C" [[bisheng::core_ratio(0, 1)]] __global__ __aicore__ void dispatch_jit(
+    __gm__ uint8_t* x, __gm__ uint8_t* expert_ids, __gm__ uint8_t* expand_x_out,
+    __gm__ uint8_t* dynamic_scales_out, __gm__ uint8_t* expert_token_nums_out,
+    __gm__ uint8_t* send_counts_out, __gm__ uint8_t* destination_index_out,
+    __gm__ uint8_t* num_tokens_per_rank_out, __gm__ uint8_t* input_scales,
+    __gm__ uint8_t* peer_ptrs) {
+    deep_ep::run_ep16_dispatch<16, 512, 8192, 8, 640, 56, 221184, false, true>(
+        x, expert_ids, expand_x_out, dynamic_scales_out, expert_token_nums_out, send_counts_out,
+        destination_index_out, num_tokens_per_rank_out, input_scales, peer_ptrs,
+        DEEPEP_EP16_STATIC_RANK, DEEPEP_EP16_STATIC_BS, asc_get_block_idx());
+}
+#endif

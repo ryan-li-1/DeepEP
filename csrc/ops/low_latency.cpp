@@ -314,7 +314,7 @@ void bind_low_latency(py::module_& module)
             try {
                 auto plan = layout(p, b, h, k, e, mode);
                 py::dict result;
-                result["pair8"] = p == 16;
+                result["pair8"] = false;
                 result["capacity_rows"] = plan.capacityRows;
                 // Smooth INT8 emits one FP32 scale per expanded row; the legacy
                 // per-128 packing only applies to prequantized FP8.
@@ -423,13 +423,13 @@ void bind_low_latency(py::module_& module)
                        // Session owns separate fixed recv and mirror reservations.
                        seed(layout.recv, int64_t(session.world()) * capacity);
                        seed(layout.mirror, capacity);
-                       const int64_t frames = 22 + deep_ep::kPlanAreaBytes / 512U;
+                       const int64_t frames = 24;
                        auto controls = at_npu::native::from_blob(
                            local + layout.count_recv, {frames * 128}, [](void*) {},
                            at::TensorOptions().dtype(at::kInt), npu_stream.device());
                        controls.as_strided({frames, 8}, {128, 1})
                            .fill_(int64_t(deep_ep::kEp16TokenSentinel));
-                       controls.as_strided({22, 1}, {128, 1},
+                       controls.as_strided({frames, 1}, {128, 1},
                                            offsetof(deep_ep::layout::CountFrame, num_tokens) / sizeof(uint32_t))
                            .zero_();
                    }
@@ -478,7 +478,7 @@ void bind_low_latency(py::module_& module)
         void* peer_ptrs = static_cast<uint8_t*>(comm_args) + offsetof(deep_ep::comm::CommArgs, peerMems);
         void* x = get("input", {b, h}, dtype.c_str());
         void* expert_ids = get("indices", {b, k}, "int32");
-        void* expert_scales = get("weights", {b, k}, "float32");
+        void* expert_scales = ep16 ? nullptr : get("weights", {b, k}, "float32");
         void* expand_x_out = get("output", {rows, h}, smooth_int8 ? "int8" : dtype.c_str());
         // Both formats occupy four bytes per 128 hidden elements. The kernel
         // transports opaque bytes: FP32 per-128 or packed E8M0 per-32.
@@ -496,7 +496,7 @@ void bind_low_latency(py::module_& module)
         void* send_counts_out = get("send_counts", {e}, "int32");
         void* token_type_out = ep16 ? nullptr : get("token_type", {c}, "int32");
         void* destination_index_out = get("destination_index", {c, 3}, "int32");
-        void* relay_read_index_out = ep16 ? get("pair8_plan", {2, capacity, 16}, "int32") : get("relay_read_index", {c, k, 2}, "int32");
+        void* relay_read_index_out = ep16 ? nullptr : get("relay_read_index", {c, k, 2}, "int32");
         // Per-rank send metadata is sized by the admitted capacity M, while the
         // kernel only fills the first B rows.
         void* num_tokens_per_rank_out = ep16 ? get("num_tokens_per_rank", {16}, "int32") : nullptr;
