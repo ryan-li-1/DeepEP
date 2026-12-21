@@ -553,8 +553,6 @@ class ElasticBuffer:
                         "comm_args": runtime.low_latency_comm_args,
                     }
                     if ep16:
-                        # The paired source can be larger than this rank's B.
-                        tensors["pair8_plan"] = torch.empty((2, capacity, 16), dtype=torch.int32, device=hidden.device)
                         tensors["num_tokens_per_rank"] = torch.empty((16,), dtype=torch.int32, device=hidden.device)
                     else:
                         tensors.update(
@@ -602,8 +600,6 @@ class ElasticBuffer:
                     )
                     result.destination_index = tensors["destination_index"]
                     if ep16:
-                        result._put_route_tag = native.low_latency_pair8_tag
-                        result.pair8_plan = tensors["pair8_plan"]
                         result.num_tokens_per_rank = tensors["num_tokens_per_rank"]
                     else:
                         if runtime.ll_backend == "rdma":
@@ -774,10 +770,7 @@ class ElasticBuffer:
         UB/SHMEM capacity and require 32-element alignment.
         BF16 input with `smooth` uses shared Smooth INT8 Group4 directly, with the
         same native layout limits. Every EP16 configuration retains per-expert
-        row identities and Pair8 source/relay plans, including zero-padded weights
-        when K<8.
-        EP16 returns a full contiguous Pair8 plan with physical pitch M and
-        NPU-resident `num_tokens_per_rank: int32[16]` in logical rank
+        row identities and NPU-resident `num_tokens_per_rank: int32[16]` in logical rank
         order. Dispatch never reads these counts on the Host.
         Unsupported EP16 RoCE configurations raise before payload launch.
         Other backends retain H <= 7168: BF16 (H divisible by 16) or FP8
@@ -865,8 +858,7 @@ class ElasticBuffer:
                     )
                 if smooth is not None:
                     raise NotImplementedError(
-                        "Smooth INT8 dispatch requires the low-latency path and a BF16 [1, H] "
-                        "FP32 smooth table"
+                        "Smooth INT8 dispatch requires the low-latency path and a BF16 [1, H] FP32 smooth table"
                     )
         if runtime.ll_backend == "rdma" and runtime.world_size == 16:
             raise NotImplementedError("EP16 RoCE Dispatch requires a supported low-latency configuration")
