@@ -25,6 +25,7 @@ Modified by Joyce_An 2026
 
 - **高吞吐 Prefill：** 基于 URMA 的 dispatch/combine，集成 notify 与 Server 级 token 去重，支持 EP32/64/128/256；具体支持范围见 [Elastic 文档](docs/elastic.md)。
 - **低时延 Decode：** 通过同一 V2 接口提供小批量 dispatch/combine，覆盖 EP64/128。
+- **EP16 RoCE Dispatch：** 按容量 M 切换 MTE 与批量 UDMA 模板，并输出兼容 PR #45 Combine 的原始 `source_weights`；范围及构建补丁见 [Elastic 文档](docs/elastic.md)和[构建指南](docs/build.md)。
 - **MegaMoE Prefill（实验性）：** W4A8 通信与专家计算融合，覆盖 EP32/64/128。
 - **MegaMoE Decode（实验性）：** 小批量 W4A8 融合推理，覆盖 EP64/128，与 Prefill 共用同一个 MegaMoE 前向入口。
 

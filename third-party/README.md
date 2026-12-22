@@ -23,8 +23,9 @@ SHMEM 已有构建产物时，确认停止使用该 SDK 后可向准备脚本显
 
 ```bash
 git submodule update --init --recursive
+git -C third-party/shmem apply ../patches/shmem-ep16-udma.patch
 # 先加载 CANN 9.2.0 环境，再显式准备 SHMEM；不需要另外 clone CATLASS。
-python scripts/build_shmem.py
+python scripts/build_shmem.py --allow-local-changes
 ```
 
 以上命令从主仓库根目录运行。SHMEM 准备入口检查固定提交、干净源码和 CANN 版本，调用其上游构建脚本，
@@ -32,8 +33,23 @@ python scripts/build_shmem.py
 离线环境需预先提供 `third-party/shmem/3rdparty/json/single_include/nlohmann/json.hpp` 及对应源码。
 
 已有 build/install 时默认停止，避免覆盖正在被其他作业使用的 SDK。明确需要重建时，先停止使用该 SDK 的作业，
-再运行 `python scripts/build_shmem.py --rebuild`；上游会重新生成该子模块的 build/install，随后必须重建依赖它的 wheel。
+再运行 `python scripts/build_shmem.py --allow-local-changes --rebuild`；上游会重新生成该子模块的 build/install，随后必须重建依赖它的 wheel。
 默认拒绝修改过的源码；开发验证可显式传入 `--allow-local-changes`，脚本会记录修改指纹，并在编译后检查源码未再次变化。该选项不允许更换锁定提交；`--rebuild` 不会强制重置或覆盖源码。
+
+EP16 Dispatch 使用本地 SHMEM 扩展 `aclshmemx_udma_qp_prepare_put/submit_put_batch`：
+在 UB 并行构造最多 8 SGE 的 WQE，指定 QP 批量提交，由 SDK 处理 SQ 信用检查、回绕和 doorbell。
+WQE 使用 RO，每条已使用物理 SQ 的最后一条现有数据 WQE 请求一个 CQE，不增加额外 WQE。
+Dispatch 不轮询 CQ，也不回收 SQ/CQ 信用；后续算子须通过共享队列状态及时回收，
+单独循环 Dispatch 的调用方也须承担该职责。RO CQE 不作为前序数据的 SO fence；
+接收就绪仍由包内 epoch 检查，GM 源及三个 Dispatch bank 的生命周期须覆盖远端消费。
+扩展位于现有 `shmem_device_udma.h/.hpp`，不改变 Host ABI。补丁随主仓库保存在
+[`patches/shmem-ep16-udma.patch`](patches/shmem-ep16-udma.patch)，子模块仍锁定上述提交；
+在干净子模块上按上述命令应用一次，已应用时不重复执行 `git apply`。
+Sender 与 Relay 使用公开的 opaque context 提交，不直接读写 SDK 的 SQ/CQ 状态。
+配对发送使用 `prepare_put_batch/publish_put_batch` 将 WQE 拷贝与数据就绪等待重叠；
+SDK 完成 SQ 拷贝后敲一次门铃，UB 即可复用，本地 kernel 结束不代表源 GM 可任意覆写。
+构建时运行 `python scripts/build_shmem.py --allow-local-changes`；已有 SDK 时加 `--rebuild`，
+随后重建 wheel。完整参数、UB 布局和 QP 别名约束见该接口的头文件注释。
 
 未设置环境变量时，wheel 构建默认使用 `third-party/shmem/install/shmem` 与 `third-party/catlass`。
 已有 SDK/源码可继续用 `SHMEM_ROOT`、`CATLASS_ROOT` 显式覆盖。`pip wheel` 本身不下载、不编译外部 SDK。

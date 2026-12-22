@@ -140,13 +140,26 @@ void validate_ep16_dispatch(Session& session, int h, int k, int e, int capacity,
         k <= 0 || k > 8 || k > e || (!smooth_int8 && !fp8))
         throw std::invalid_argument(
             "EP16 Dispatch requires 56 AIV, aligned H<=8192, M<=512, E<=1024, K<=8, and FP8 or shared Smooth INT8");
-    const auto mode = smooth_int8 ? deep_ep::layout::InputMode::SharedSmoothInt8 : deep_ep::layout::InputMode::Fp8;
-    if (std::max(deep_ep::layout::WorkspaceBytes(h, capacity, e, k, mode),
-                 deep_ep::layout::QuantPackBytes(h, capacity, e, k, mode)) >
-        uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
+    uint64_t workspace_bytes = 0U, bank_end = 0U;
+    bool bank_fits = false;
+    if (deep_ep::Ep16UsesMte(uint32_t(capacity))) {
+        const auto mode = smooth_int8 ? deep_ep::ep16_mte::layout::InputMode::SharedSmoothInt8
+                                      : deep_ep::ep16_mte::layout::InputMode::Fp8;
+        workspace_bytes = deep_ep::ep16_mte::layout::WorkspaceBytes(h, capacity, e, k, mode);
+        const deep_ep::ep16_mte::layout::DispatchGMLayout bank(2U);
+        bank_fits = bank.Fits(2U);
+        bank_end = bank.end;
+    } else {
+        const auto mode = smooth_int8 ? deep_ep::layout::InputMode::SharedSmoothInt8 : deep_ep::layout::InputMode::Fp8;
+        workspace_bytes = std::max(deep_ep::layout::WorkspaceBytes(h, capacity, e, k, mode),
+                                   deep_ep::layout::QuantPackBytes(h, capacity, e, k, mode));
+        const deep_ep::layout::DispatchGMLayout bank(2U);
+        bank_fits = bank.Fits(2U);
+        bank_end = bank.end;
+    }
+    if (workspace_bytes > uint64_t(deep_ep::jit_num_ubuf_bytes_per_vec_core()))
         throw std::invalid_argument("EP16 Dispatch workspace exceeds available UB");
-    const deep_ep::layout::DispatchGMLayout bank(2U);
-    if (!bank.Fits(2U) || bank.end > session.capacity())
+    if (!bank_fits || bank_end > session.capacity())
         throw std::invalid_argument("EP16 Dispatch overlaps reserved Combine memory or SHMEM bounds");
 }
 }  // namespace
@@ -403,42 +416,65 @@ void bind_low_latency(py::module_& module)
             local + deep_ep::kEp16PhaseOffset, {int64_t(cores) * deep_ep::kEp16PhaseStride / int64_t(sizeof(uint32_t))},
             [](void*) {}, at::TensorOptions().dtype(at::kInt), npu_stream.device());
         phases.as_strided({int64_t(cores), 1}, {int64_t(deep_ep::kEp16PhaseStride / sizeof(uint32_t)), 1}).zero_();
-        // Keep the old physical SQ snapshots until their owning core
-        // reclaims them. Python completes all ranks before a reset.
-        phases
-            .as_strided({int64_t(cores), 1}, {int64_t(deep_ep::kEp16PhaseStride / sizeof(uint32_t)), 1},
-                        offsetof(deep_ep::Ep16UrmaRetirementState, reset_pending) / sizeof(uint32_t))
-            .fill_(1);
         auto watermark = at_npu::native::from_blob(
             local + deep_ep::kEp16CountWatermarkOffset, {1}, [](void*) {}, at::TensorOptions().dtype(at::kInt),
             npu_stream.device());
         watermark.zero_();
+        const bool mte = deep_ep::Ep16UsesMte(uint32_t(capacity));
         const auto mode = smooth_int8 ? deep_ep::layout::InputMode::SharedSmoothInt8 : deep_ep::layout::InputMode::Fp8;
+        const auto mte_mode = smooth_int8 ? deep_ep::ep16_mte::layout::InputMode::SharedSmoothInt8
+                                          : deep_ep::ep16_mte::layout::InputMode::Fp8;
         const deep_ep::layout::TokenLayout<> token_layout(h, mode);
-        const int64_t slot_words = token_layout.get_gm_stride() / sizeof(uint32_t);
-        const int64_t packet_words = token_layout.get_num_bytes() / sizeof(uint32_t);
+        const deep_ep::ep16_mte::layout::TokenLayout<> mte_token_layout(h, mte_mode);
+        const int64_t slot_words =
+            (mte ? mte_token_layout.get_gm_stride() : token_layout.get_gm_stride()) / sizeof(uint32_t);
+        const int64_t packet_words =
+            (mte ? mte_token_layout.get_gm_stride() : token_layout.get_num_bytes()) / sizeof(uint32_t);
         auto seed = [&](uint64_t offset, int64_t sources) {
             auto storage = at_npu::native::from_blob(
                 local + offset, {sources * capacity * slot_words}, [](void*) {}, at::TensorOptions().dtype(at::kInt),
                 npu_stream.device());
-            // Ranks keep fixed reservations; packets inside each rank are compact.
-            const int64_t full_segments = token_layout.physical_probes - 1U;
-            storage
-                .as_strided({sources, capacity, full_segments},
-                            {capacity * slot_words, packet_words, 512 / sizeof(uint32_t)}, 512 / sizeof(uint32_t) - 1U)
-                .fill_(int64_t(deep_ep::kEp16TokenSentinel));
-            storage.as_strided({sources, capacity}, {capacity * slot_words, packet_words}, packet_words - 1U)
-                .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+            if (mte) {
+                // Legacy MTE rows retain a padded GM stride and first-word probes.
+                storage
+                    .as_strided({sources, capacity, int64_t(mte_token_layout.physical_probes)},
+                                {capacity * slot_words, packet_words, 512 / sizeof(uint32_t)})
+                    .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+            } else {
+                // Large rows are compact within each fixed source reservation.
+                const int64_t full_segments = token_layout.physical_probes - 1U;
+                storage
+                    .as_strided({sources, capacity, full_segments},
+                                {capacity * slot_words, packet_words, 512 / sizeof(uint32_t)},
+                                512 / sizeof(uint32_t) - 1U)
+                    .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                storage
+                    .as_strided({sources, capacity}, {capacity * slot_words, packet_words},
+                                token_layout.get_payload_bytes() / sizeof(int32_t) - 1U)
+                    .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+            }
         };
         for (uint32_t bank = 0U; bank < deep_ep::kEp16DispatchBanks; ++bank) {
-            const deep_ep::layout::DispatchGMLayout layout(bank);
-            // Session owns separate fixed recv and mirror reservations.
-            seed(layout.recv, session.world());
-            seed(layout.mirror, 1);
-            const int64_t frames = 24;
+            const deep_ep::layout::DispatchGMLayout large_layout(bank);
+            const deep_ep::ep16_mte::layout::DispatchGMLayout mte_layout(bank);
+            seed(mte ? mte_layout.recv : large_layout.recv, session.world());
+            seed(mte ? mte_layout.mirror : large_layout.mirror, 1);
+            if (!mte && h % 512 == 0 && token_layout.get_payload_bytes() == uint32_t(h + 128) &&
+                token_layout.get_payload_bytes() < token_layout.get_num_bytes()) {
+                auto storage = at_npu::native::from_blob(
+                    local + large_layout.recv, {session.world() * capacity * slot_words}, [](void*) {},
+                    at::TensorOptions().dtype(at::kInt), npu_stream.device());
+                storage.as_strided({session.world(), capacity, h / 512}, {capacity * slot_words, h / 4, 128}, 127)
+                    .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+                storage
+                    .as_strided({session.world(), capacity}, {capacity * slot_words, 32},
+                                int64_t(capacity) * h / 4 + 31)
+                    .fill_(int64_t(deep_ep::kEp16TokenSentinel));
+            }
+            const int64_t frames = mte ? 22 : 24;
             auto controls = at_npu::native::from_blob(
-                local + layout.count_recv, {frames * 128}, [](void*) {}, at::TensorOptions().dtype(at::kInt),
-                npu_stream.device());
+                local + (mte ? mte_layout.count_recv : large_layout.count_recv), {frames * 128}, [](void*) {},
+                at::TensorOptions().dtype(at::kInt), npu_stream.device());
             controls.as_strided({frames, 8}, {128, 1}).fill_(int64_t(deep_ep::kEp16TokenSentinel));
             controls
                 .as_strided({frames, 1}, {128, 1}, offsetof(deep_ep::layout::CountFrame, num_tokens) / sizeof(uint32_t))
@@ -489,7 +525,7 @@ void bind_low_latency(py::module_& module)
         void* peer_ptrs = static_cast<uint8_t*>(comm_args) + offsetof(deep_ep::comm::CommArgs, peerMems);
         void* x = get("input", {b, h}, dtype.c_str());
         void* expert_ids = get("indices", {b, k}, "int32");
-        void* expert_scales = ep16 ? nullptr : get("weights", {b, k}, "float32");
+        void* expert_scales = get("weights", {b, k}, "float32");
         void* expand_x_out = get("output", {rows, h}, smooth_int8 ? "int8" : dtype.c_str());
         // Both formats occupy four bytes per 128 hidden elements. The kernel
         // transports opaque bytes: FP32 per-128 or packed E8M0 per-32.
@@ -512,7 +548,7 @@ void bind_low_latency(py::module_& module)
         // kernel only fills the first B rows.
         void* num_tokens_per_rank_out = ep16 ? get("num_tokens_per_rank", {16}, "int32") : nullptr;
         void* source_mask_out = ep16 ? num_tokens_per_rank_out : get("source_mask", {capacity}, "int32");
-        void* source_weights_out = ep16 ? nullptr : get("source_weights", {capacity, k}, "float32");
+        void* source_weights_out = get("source_weights", {capacity, k}, "float32");
         // Shared FP32 [1,H] coefficients occupy BF16's unused input-scales slot.
         // Revalidate native calls that bypass Python admission.
         void* smooth_ptr = nullptr;

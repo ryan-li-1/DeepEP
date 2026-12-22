@@ -1091,6 +1091,10 @@ def verify_group4_source_metadata(handle, args, world, rank, routes):
         tokens_per_rank = handle.num_tokens_per_rank.cpu().tolist()
         if tokens_per_rank != [args.num_tokens] * world:
             raise AssertionError(f"EP16 num_tokens_per_rank differs from equal-rank inputs: {tokens_per_rank}")
+        expected = (torch.arange(1, args.num_topk + 1, dtype=torch.float32) / 32).repeat(args.num_tokens, 1)
+        actual = handle.source_weights[: args.num_tokens].cpu().contiguous()
+        if not torch.equal(actual.view(torch.int32), expected.contiguous().view(torch.int32)):
+            raise AssertionError("EP16 source_weights must preserve original gate bits for PR45 Combine")
         return
     expected_masks, expected_weights = [], []
     for selected in routes[rank]:

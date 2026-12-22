@@ -44,8 +44,9 @@ EpGmmFused 通过 `DEEPEP_BUILD_EP_GMM_FUSED=ON` 构建 AllToAllV → GMM 和 GM
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
 git submodule update --init --recursive -- third-party/shmem
+git -C third-party/shmem apply ../patches/shmem-ep16-udma.patch
 unset SHMEM_ROOT CATLASS_ROOT  # 使用仓内依赖；外部 SDK 用户见下文。
-python scripts/build_shmem.py
+python scripts/build_shmem.py --allow-local-changes
 export DEEPEP_NPU_ARCH=Ascend950
 
 python -m pip install -r requirements-build.txt
@@ -53,6 +54,9 @@ python -m pip install -r requirements-build.txt
 
 主构建默认查找 `third-party/shmem/install/shmem`；MegaMoE 启用时默认查找 `third-party/catlass`。
 准备脚本默认要求 SHMEM 源码干净且提交与锁文件一致；已有 build/install 时要求显式 `--rebuild`（会再生成这些构建产物）。
+本分支的 EP16 Dispatch 需要仓内 `third-party/patches/shmem-ep16-udma.patch`；
+在干净的固定提交上应用一次，再以 `--allow-local-changes` 构建，脚本会记录补丁后的源码指纹。
+已应用补丁的 checkout 不要重复执行 `git apply`。外部 SDK 也须由同一固定提交和补丁构建。
 更换 SDK 前停止使用它的作业，之后重建 wheel。完整边界及离线依赖见 [第三方依赖](../third-party/README.md)。
 
 外部 SDK 必须以 HNS_1825 RDMA 构建。下面的 `HNS_1825_PI_ON_CHIP` 必须由 SDK 提供方根据编译记录设置为 0 或 1，不能由算子自行猜测。
